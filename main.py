@@ -29,14 +29,16 @@ for i, arg in enumerate(sys.argv):
     elif arg.startswith("--site="):
         site = arg.split("=")[1]
 
-# 기본 .env 로드 (공용 API 키 포함)
-load_dotenv()
+# 기본 .env 로드 (실행 위치와 무관하게 스크립트 폴더 기준 로드)
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(_BASE_DIR, ".env"))
 
 # 사이트가 worker인 경우 .env.worker로 덮어쓰기
 if site == "worker":
-    if os.path.exists(".env.worker"):
+    _worker_env = os.path.join(_BASE_DIR, ".env.worker")
+    if os.path.exists(_worker_env):
         print("  [안내] winone-worker.com 설정(.env.worker) 로드 중...")
-        load_dotenv(".env.worker", override=True)
+        load_dotenv(_worker_env, override=True)
     else:
         print("  [경고] .env.worker 파일이 존재하지 않아 기본 .env 설정을 사용합니다.")
 
@@ -49,10 +51,9 @@ from image_fetcher import ImageFetcher
 from wordpress_publisher import WordPressPublisher
 
 
-def get_recent_post_keywords(count: int = 5) -> list:
+def get_recent_post_keywords(count: int = 50) -> list:
     """
-    WordPress에서 최근 발행된 글의 키워드/제목 목록을 가져옴
-    중복 주제 방지에 사용
+    WordPress에서 최근 발행된 글의 키워드/제목 목록을 가져옴 (최대 50개로 확대하여 카니발리제이션 방지)
     """
     wp_url = os.getenv("WP_URL", "").rstrip("/")
     username = os.getenv("WP_USERNAME")
@@ -61,21 +62,24 @@ def get_recent_post_keywords(count: int = 5) -> list:
     try:
         credentials = f"{username}:{app_password}"
         token = base64.b64encode(credentials.encode()).decode()
-        headers = {"Authorization": f"Basic {token}"}
+        headers = {
+            "Authorization": f"Basic {token}",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/128.0.0.0"
+        }
 
         resp = requests.get(
             f"{wp_url}/wp-json/wp/v2/posts",
             headers=headers,
-            params={"per_page": count, "status": "publish", "orderby": "date"},
-            timeout=10
+            params={"per_page": min(count, 60), "status": "publish", "orderby": "date", "_fields": "title"},
+            timeout=12
         )
         if resp.status_code == 200:
             posts = resp.json()
             keywords = []
             for post in posts:
+                import re as _re
                 title = post.get("title", {}).get("rendered", "")
-                # 태그도 가져오기 위해 tags 필드 확인
-                tags_ids = post.get("tags", [])
+                title = _re.sub(r"<[^>]+>", "", title)
                 keywords.append(title)
             print(f"  최근 {len(keywords)}개 글 제목 확인 완료")
             return keywords
@@ -84,22 +88,39 @@ def get_recent_post_keywords(count: int = 5) -> list:
     return []
 
 
+GENERIC_STOPWORDS = {
+    "방법", "정리", "완벽", "핵심", "정보", "신청", "조건", "자격", "기준", "가이드",
+    "꿀팁", "총정리", "최신", "주의사항", "확인", "비교", "절차", "계산", "조회",
+    "2024년", "2025년", "2026년", "2027년", "2026", "2027", "직장인", "모바일"
+}
+
+
 def is_duplicate_topic(keyword: str, recent_titles: list) -> bool:
     """
-    키워드가 최근 글 제목과 주제가 겹치는지 확인
-    핵심 명사 2개 이상 겹치면 중복으로 판단
+    키워드가 최근 50개 글 제목과 주제가 겹치는지 정밀 확인 (키워드 카니발리제이션 원천 차단)
+    - 최근 25개 글 내에 핵심 고유 명사(예: 근로장려금, 역류성식도염, 종합소득세 등)가 1개라도 동일하면 중복 처리
+    - 최근 50개 글 내에 의미 단어 2개 이상 겹치면 중복 처리
     """
     if not recent_titles:
         return False
 
-    # 키워드에서 의미 있는 단어 추출 (2글자 이상)
-    kw_words = set(w for w in keyword.split() if len(w) >= 2)
+    import re as _re
+    clean_kw = _re.sub(r"[^가-힣a-zA-Z0-9\s]", " ", keyword)
+    kw_words = [w for w in clean_kw.split() if len(w) >= 2]
+    core_nouns = [w for w in kw_words if w not in GENERIC_STOPWORDS and len(w) >= 3]
 
-    for title in recent_titles:
-        # 제목에서 의미 있는 단어 추출
-        title_words = set(w for w in title.replace("-", " ").split() if len(w) >= 2)
-        overlap = kw_words & title_words
-        # 2개 이상 단어가 겹치면 중복 주제로 판단
+    for idx, title in enumerate(recent_titles):
+        clean_title = _re.sub(r"[^가-힣a-zA-Z0-9\s]", " ", title)
+        title_words = set(w for w in clean_title.split() if len(w) >= 2)
+
+        # 최근 25개 글 이내에 핵심 주제 명사가 그대로 포함되어 있으면 중복 차단
+        if idx < 25 and core_nouns:
+            for cn in core_nouns:
+                if cn in clean_title:
+                    print(f"  [!] 최근 25개 내 동일 핵심주제 감지 ('{cn}'): '{keyword}' <-> '{title}'")
+                    return True
+
+        overlap = set(kw_words) & title_words - GENERIC_STOPWORDS
         if len(overlap) >= 2:
             print(f"  [!] 중복 주제 감지: '{keyword}' - '{title}' (겹치는 단어: {overlap})")
             return True
@@ -124,8 +145,9 @@ def check_env_vars():
 
 def save_article_log(keyword_data: dict, article: dict, post_url: str):
     """발행 로그 저장"""
-    os.makedirs("logs", exist_ok=True)
-    log_file = f"logs/{datetime.now().strftime('%Y-%m')}_posts.jsonl"
+    logs_dir = os.path.join(_BASE_DIR, "logs")
+    os.makedirs(logs_dir, exist_ok=True)
+    log_file = os.path.join(logs_dir, f"{datetime.now().strftime('%Y-%m')}_posts.jsonl")
 
     log_entry = {
         "date": datetime.now().isoformat(),
@@ -278,13 +300,10 @@ def main():
         }
         print(f"\n[수동 키워드] {args.keyword} ({args.category})")
     else:
-        print("\n[Step 1] 트렌드 키워드 탐색")
+        print("\n[Step 1] 트렌드 키워드 탐색 및 최근 50개 글 중복 검사")
+        recent_titles = get_recent_post_keywords(50)
         trend_finder = TrendFinder(site=args.site)
-        ranked_keywords = trend_finder.find_ranked_keywords()
-
-        # 최근 10개 글 제목 가져오기 (중복 방지)
-        print("\n  최근 발행 글 확인 중 (중복 주제 방지)...")
-        recent_titles = get_recent_post_keywords(10)
+        ranked_keywords = trend_finder.find_ranked_keywords(recent_titles=recent_titles)
 
         # 순위 순서대로 중복 아닌 키워드 선택
         keyword_data = None
@@ -297,10 +316,10 @@ def main():
             print(f"  [OK] {rank}위 '{kw}' 선택 (중복 없음)")
             break
 
-        # 모두 중복이면 1위 사용 (최후 fallback)
+        # 모두 중복이면 가장 뒤쪽 신선한 후보 사용
         if keyword_data is None:
-            keyword_data = ranked_keywords[0]
-            print(f"  [!] 모든 후보가 최근 글과 유사 -> 1위 '{keyword_data['keyword']}' 사용")
+            keyword_data = ranked_keywords[-1]
+            print(f"  [!] 모든 후보 유사 -> 대체 후보 '{keyword_data['keyword']}' 사용")
 
     print(f"  키워드: {keyword_data['keyword']} | 카테고리: {keyword_data['category']}")
     print(f"  Google 점수: {keyword_data.get('google_score', 'N/A')} | Naver 비율: {keyword_data.get('naver_ratio', 'N/A')}")
@@ -316,14 +335,15 @@ def main():
     if args.dry:
         print("\n[미리보기 모드 - 발행 안 함]")
 
-        # 이미지 실제 다운로드 (미리보기용 3장)
+        # 이미지 실제 다운로드 및 카드 합성 (미리보기용 3장)
         print("  이미지 3장 가져오는 중...")
-        image_fetcher = ImageFetcher()
+        image_fetcher = ImageFetcher(site=args.site)
         images_list = image_fetcher.get_images(
             keyword_data.get("keyword_en", keyword_data["keyword"]),
             keyword_data["category"],
             keyword_data["keyword"],
-            count=3
+            count=3,
+            article_meta=article
         )
 
         content = article['content']
@@ -406,14 +426,15 @@ def main():
         print(f"  → 파일을 크롬으로 열어서 확인하세요!")
         return
 
-    # Step 3: 이미지 가져오기 (3장)
-    print("\n[Step 3] 이미지 선택 (3장)")
-    image_fetcher = ImageFetcher()
+    # Step 3: 이미지 가져오기 및 프리미엄 한글 매거진 카드 합성 (3장)
+    print("\n[Step 3] 이미지 선택 및 한글 썸네일 합성 (3장)")
+    image_fetcher = ImageFetcher(site=args.site)
     images_list = image_fetcher.get_images(
         keyword_data.get("keyword_en", keyword_data["keyword"]),
         keyword_data["category"],
         keyword_data["keyword"],
-        count=3
+        count=3,
+        article_meta=article
     )
     print(f"  이미지 선택 완료: {len(images_list)}개 획득")
 

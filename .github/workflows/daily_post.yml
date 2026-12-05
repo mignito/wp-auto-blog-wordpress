@@ -24,10 +24,14 @@ jobs:
           python-version: '3.11'
           cache: 'pip'
 
-      - name: 패키지 설치
-        run: pip install -r requirements.txt
+      - name: 패키지 및 한글 폰트 설치
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-nanum
+          pip install -r requirements.txt
 
-      - name: 자동 포스팅 실행
+      - name: 자동 포스팅 실행 (winone-life.com)
+        continue-on-error: true
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -42,6 +46,7 @@ jobs:
         run: python main.py --site life
 
       - name: 자동 포스팅 실행 (winone-worker.com)
+        if: always()
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

@@ -270,41 +270,84 @@ class WordPressPublisher:
             print(f"  이미지 업로드 오류: {e}")
         return None
 
-    def set_rankmath_seo(self, post_id: int, article: dict):
-        """Rank Math 포커스 키워드 설정 - 3가지 방법으로 시도"""
+    def resolve_smart_category_id(self, article: dict) -> int:
+        """winone-life.com인 경우 주제별 전문 SEO 카테고리로 자동 분배, 그 외 사이트는 기존 카테고리 유지"""
+        title = article.get("title", "")
+        cat = article.get("category", "")
+        if "winone-life.com" in self.wp_url and "blog." not in self.wp_url:
+            if "의학" in cat or "건강" in cat or re.search(r"증상|치료|원인|질환|병원|검진|접종|내시경|실손|혈당|혈압|수술|임플란트|백내장", title):
+                return 43   # 의학 연구
+            if re.search(r"세금|절세|연말정산|종합소득세|상속세|증여세|양도|소득공제|세액공제|환급", title):
+                return 327  # 세금·절세·연말정산
+            if re.search(r"지원금|장려금|실업급여|육아|출산|바우처|보조금|수당|내일배움|청년|기초연금|복지", title):
+                return 328  # 정부지원금·복지
+            if "금융" in cat or re.search(r"대출|금리|보험|ISA|IRP|ETF|청약|신용|채무|카드|예금|적금|투자|배당|연금|건보료|피부양자", title):
+                return 326  # 금융·대출·투자
+            return 329      # 생활·꿀팁
+        return self.get_category_id("기타정보")
+
+    def set_rankmath_seo(self, post_id: int, post_url: str, article: dict):
+        """Rank Math 공식 REST 엔드포인트 메타 설정 + 사이트맵 캐시 실시간 갱신 + IndexNow 즉시 색인 제출"""
         focus_keywords_str = article.get(
             "focus_keywords_str",
             article.get("focus_keyword", "")
         )
-        kws = article.get("focus_keywords", [article.get("focus_keyword", "")])
+        meta_desc = article.get("meta_description", "")
 
-        # 방법 1: REST API meta 업데이트
+        # 1. Rank Math 공식 /rankmath/v1/updateMeta 호출
         try:
-            resp = self._post(
-                self._api_url(f"posts/{post_id}"),
+            rm_resp = self._post(
+                f"{self.wp_url}/wp-json/rankmath/v1/updateMeta",
                 json={
-                    "comment_status": "closed",
-                    "ping_status":    "closed",
+                    "objectID": post_id,
+                    "objectType": "post",
                     "meta": {
                         "rank_math_focus_keyword": focus_keywords_str,
-                        "rank_math_title":         article["title"],
-                        "rank_math_description":   article.get("meta_description", ""),
-                        "_yoast_wpseo_focuskw":    article.get("focus_keyword", ""),
-                        "_yoast_wpseo_title":      article["title"],
-                        "_yoast_wpseo_metadesc":   article.get("meta_description", ""),
+                        "rank_math_title": article["title"],
+                        "rank_math_description": meta_desc,
                     }
                 },
                 timeout=10
             )
+            print(f"  [RankMath] 메타데이터 등록 상태: HTTP {rm_resp.status_code}")
         except Exception as e:
-            print(f"  REST meta 업데이트 오류: {e}")
+            print(f"  [RankMath] updateMeta 경고: {e}")
 
-        # 방법 2: XML-RPC로 post meta 직접 설정
-        self._set_meta_xmlrpc(post_id, "rank_math_focus_keyword", focus_keywords_str)
+        # 2. Rank Math XML 사이트맵 캐시 실시간 플러시 (사이트맵 멈춤 현상 영구 방지)
+        try:
+            sm_resp = self._post(
+                f"{self.wp_url}/wp-json/rankmath/v1/updateSettings",
+                json={
+                    "type": "sitemap",
+                    "settings": {
+                        "items_per_page": "500",
+                        "include_images": "on",
+                        "include_featured_image": "on",
+                        "ping_search_engines": "on",
+                        "pt_post_sitemap": "on",
+                        "pt_page_sitemap": "on",
+                        "tax_category_sitemap": "on"
+                    },
+                    "updated": ["items_per_page"],
+                    "reset": []
+                },
+                timeout=10
+            )
+            print(f"  [Sitemap] XML 사이트맵 실시간 갱신 상태: HTTP {sm_resp.status_code}")
+        except Exception as e:
+            print(f"  [Sitemap] 갱신 경고: {e}")
 
-        print(f"  포커스 키워드 설정 시도 완료:")
-        for i, kw in enumerate(kws, 1):
-            print(f"    {i}. {kw}")
+        # 3. IndexNow (네이버 / 빙 / AI 검색엔진) 즉시 색인 제출
+        if post_url:
+            try:
+                in_resp = self._post(
+                    f"{self.wp_url}/wp-json/rankmath/v1/in/submitUrls",
+                    json={"urls": f"{post_url}\n{self.wp_url}/"},
+                    timeout=10
+                )
+                print(f"  [IndexNow] 검색엔진 즉시 색인 제출 상태: HTTP {in_resp.status_code}")
+            except Exception as e:
+                print(f"  [IndexNow] 제출 경고: {e}")
 
     def _set_meta_xmlrpc(self, post_id: int, meta_key: str, meta_value: str):
         """XML-RPC를 통한 post meta 직접 설정 (REST API 우회)"""
@@ -331,9 +374,9 @@ class WordPressPublisher:
         """
         print(f"  워드프레스 발행 준비 중...")
 
-        # 카테고리 ID 가져오기
-        category_id = self.get_category_id("기타정보")
-        time.sleep(3)
+        # 주제별 스마트 SEO 카테고리 ID 매핑 (기타정보 몰림 해소)
+        category_id = self.resolve_smart_category_id(article)
+        time.sleep(2)
 
         # 태그 생성/조회
         tag_ids = self.get_or_create_tags(article.get("tags", []))
@@ -363,7 +406,7 @@ class WordPressPublisher:
             if media_id:
                 if featured_media_id is None:
                     featured_media_id = media_id
-                uploaded_urls.append(img.get("_uploaded_url", ""))
+                uploaded_urls.append(img.get("_uploaded_url", "").replace("http://", "https://"))
             else:
                 uploaded_urls.append("")
 
@@ -415,7 +458,7 @@ class WordPressPublisher:
             "status":         self.post_status,
             "categories":     [category_id],
             "tags":           tag_ids,
-            "excerpt":        "",           # 공란 → 워드프레스 자동 요약
+            "excerpt":        article.get("meta_description", ""),
             "slug":           url_slug,
             "comment_status": "closed",     # 댓글 비허용
             "ping_status":    "closed",     # 트랙백/핑백 비허용
@@ -448,8 +491,8 @@ class WordPressPublisher:
                 post_id = post["id"]
                 post_url = post.get("link", "")
 
-                # Rank Math / Yoast SEO 메타 설정
-                self.set_rankmath_seo(post_id, article)
+                # Rank Math SEO 메타 + XML 사이트맵 플러시 + IndexNow 제출
+                self.set_rankmath_seo(post_id, post_url, article)
 
                 status_text = "발행" if self.post_status == "publish" else "임시저장"
                 print(f"  {status_text} 완료! URL: {post_url}")

@@ -88,23 +88,23 @@ HTML만 출력."""
     def __init__(self, site: str = "life"):
         self.site = site
         self.client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-        self.model = "gemini-3.1-flash-lite"                 # 본문 생성용 (고품질)
-        self.cheap_model = "gemini-3.1-flash-lite"         # 아웃라인/키워드용 (저렴)
+        self.model = "gemini-2.5-flash"
+        self.cheap_model = "gemini-2.5-flash"
+        self.fallback_models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.1-flash-lite"]
 
-    def _call_gemini(self, system_prompt, user_prompt: str, max_tokens: int = 4000, cheap: bool = False) -> str:
-        """Gemini API 호출 (503/429 대기 및 재시도 포함)"""
+    def _call_gemini(self, system_prompt, user_prompt: str, max_tokens: int = 5000, cheap: bool = False, json_mode: bool = False) -> str:
+        """Gemini API 호출 (503/429 발생 시 다중 모델 자동 폴백 및 재시도)"""
         import time
-        model = self.cheap_model if cheap else self.model
-        
+
         if isinstance(system_prompt, list):
             system_str = "\n".join([item["text"] for item in system_prompt if "text" in item])
         else:
             system_str = str(system_prompt)
-            
-        config = types.GenerateContentConfig(
+
+        cfg_kwargs = dict(
             system_instruction=system_str,
             max_output_tokens=max_tokens,
-            temperature=0.7,
+            temperature=0.72,
             thinking_config=types.ThinkingConfig(thinking_budget=0),
             safety_settings=[
                 types.SafetySetting(
@@ -125,51 +125,44 @@ HTML만 출력."""
                 ),
             ]
         )
-        
+        if json_mode:
+            cfg_kwargs["response_mime_type"] = "application/json"
+
+        config = types.GenerateContentConfig(**cfg_kwargs)
+
         last_error = None
-        for attempt in range(3):
-            try:
-                response = self.client.models.generate_content(
-                    model=model,
-                    contents=user_prompt,
-                    config=config
-                )
-                return self._clean_response(response.text)
-            except Exception as e:
-                last_error = e
-                err_str = str(e).lower()
-                is_retryable = any(
-                    term in err_str
-                    for term in ["429", "503", "quota", "overloaded", "unavailable", "demand", "resource_exhausted"]
-                )
-                if is_retryable:
-                    wait = 15 * (attempt + 1)
-                    print(f"  Gemini API 과부하/할당량 대기... {wait}초 후 재시도 (에러: {str(e)[:60]})")
-                    time.sleep(wait)
-                else:
-                    raise
+        for m_idx, model_name in enumerate(self.fallback_models):
+            for attempt in range(2):
+                try:
+                    response = self.client.models.generate_content(
+                        model=model_name,
+                        contents=user_prompt,
+                        config=config
+                    )
+                    return self._clean_response(response.text)
+                except Exception as e:
+                    last_error = e
+                    err_str = str(e).lower()
+                    is_retryable = any(
+                        term in err_str
+                        for term in ["429", "503", "quota", "overloaded", "unavailable", "demand", "resource_exhausted", "not_found", "404"]
+                    )
+                    if is_retryable:
+                        wait = 6 * (attempt + 1)
+                        print(f"  [{model_name}] 과부하/제한 감지 → {wait}초 대기 후 재시도/폴백 ({str(e)[:60]})")
+                        time.sleep(wait)
+                        if "not_found" in err_str or "404" in err_str:
+                            break
+                    else:
+                        raise
         raise last_error
 
-    def _enforce_title_number(self, title: str, keyword: str) -> str:
-        import random
-        n = random.choice([3, 5, 6, 7, 8, 10])
-        if re.search(r'\d', title):
-            return title
-        if title.endswith('방법') or keyword.endswith('방법'):
-            base = keyword.rstrip('방법').rstrip()
-            new_title = f"{base} {n}가지 방법 완벽 정리"
-        elif '확인' in keyword:
-            new_title = f"{keyword}부터 {n}가지 체크포인트 총정리"
-        elif '신청' in keyword or '절차' in keyword:
-            new_title = f"{keyword} {n}단계로 쉽게 정리"
-        elif any(w in keyword for w in ['절세', '줄이는', '낮추는', '올리는', '늘리는']):
-            new_title = f"{keyword} {n}가지 꿀팁 {self.CURRENT_YEAR}년 최신"
-        elif any(w in keyword for w in ['증상', '원인', '치료']):
-            new_title = f"{keyword} {n}가지 핵심 정보 {self.CURRENT_YEAR}년 정리"
-        else:
-            new_title = f"{self.CURRENT_YEAR}년 {keyword} {n}가지 핵심 정리"
-        print(f"  제목 숫자 강제 삽입: {new_title}")
-        return new_title
+    def _polish_high_ctr_title(self, title: str, keyword: str) -> str:
+        """과거 연도(2023~2025) 오표기를 2026~2027년으로 보정하고 클릭률 높은 제목 유지"""
+        clean = re.sub(r'202[0-5]년', '2026년', (title or '').strip())
+        if len(clean) < 12:
+            clean = f"2026년 {keyword} 핵심 기준 및 신청·활용 가이드"
+        return clean
 
     def _repair_html(self, html: str) -> str:
         open_tables  = html.count('<table')
@@ -203,57 +196,69 @@ HTML만 출력."""
         return text.strip()
 
     def generate_outline(self, keyword_data: dict) -> dict:
-        """Pass 1: SEO 아웃라인 생성 (Haiku - 저렴)"""
+        """Pass 1: High-CTR SEO/GEO 아웃라인 및 썸네일 카피 생성"""
         keyword = keyword_data["keyword"]
         category = keyword_data["category"]
 
-        system = """한국 SEO 전문가. JSON 형식으로만 응답.
-핵심 원칙: 검색 의도 분석, 제목에 숫자+연도 포함, Featured Snippet 최적화, YMYL 신뢰도."""
+        system = """대한민국 최상위 포털(네이버·구글·디스커버) 및 AI 검색(GEO) 전문 수석 에디터입니다. 반드시 유효한 JSON 형식으로만 응답하세요.
+핵심 원칙:
+1. 현재 시점은 2026년 12월(2026년 연말 ~ 2027년 최신 기준)입니다. 절대 2024년, 2025년 같은 과거 연도를 제목이나 본문에 쓰지 마세요!
+2. main_title은 검색창에서 보자마자 클릭할 수밖에 없도록 포커스 키워드를 맨 앞(15자 이내)에 두고, 구체적 금액·수치·대상·숨은 혜택·실전 해결책 훅을 결합하세요 ('8단계로 쉽게 정리' 같은 기계적 교과서 제목 금지!).
+3. 썸네일 문구(thumb_badge, thumb_line1, thumb_line2, thumb_sub)에는 이모지(🔥 등)를 절대 넣지 말고 순수 한글·숫자·기호만 작성하세요."""
 
-        user = f"""키워드: "{keyword}" (카테고리: {category})
+        user = f"""키워드: "{keyword}" (카테고리: {category}, 기준 시점: 2026년 12월 ~ 2027년 최신)
 
-Rank Math SEO 만점 기준 아웃라인을 JSON으로 작성:
-- main_title: 포커스 키워드 앞배치 + 숫자(N가지/연도) 포함 (40-55자)
-- meta_description: 포커스 키워드 포함 (120-155자)
-- url_slug: 영문 하이픈, 60자 이하
-- search_intent: 정보형/거래형/탐색형
+클릭률(CTR)과 체류시간을 극대화하는 아웃라인을 JSON으로 작성하세요:
+- main_title: 포커스 키워드 앞배치 + 구체적 혜택/금액/핵심기준 훅 (38~54자, 2024년/2025년 절대 금지)
+- meta_description: 핵심 결론·수치·포커스 키워드 포함 (130~155자)
+- url_slug: 깔끔한 영문 하이픈 슬러그 (45자 이하, 연도 불필요시 생략 또는 2026/2027 사용)
+- search_intent: 정보형/거래형/실전행동형
 - target_reader: 주요 독자층
-- sections: 5-6개 [{{"h2":"","key_points":[],"include_table":bool,"include_list":bool}}]
-- faq: 3-4개 [{{"question":"","answer_hint":""}}]
+- thumb_badge: 8자 이내 카테고리 배지 (이모지 금지! 예: "금융·절세 핵심가이드", "정부지원금 필수체크", "전문의학 건강브리핑")
+- thumb_line1: 10자 이내 1줄차 핵심 주제어 (이모지 금지! 예: "연말정산 월세공제")
+- thumb_line2: 11자 이내 2줄차 강렬한 혜택·숫자·반전 훅 (이모지 금지! 예: "최대 170만원 환급법")
+- thumb_sub: 24자 내외 하단 보조 요약문 (이모지 금지!)
+- body_card_summary: 26자 내외 본문 요약 카드 핵심 한줄 (이모지 금지!)
+- sections: 5~6개 [{{"h2":"","key_points":[],"include_table":bool,"include_list":bool}}]
+- faq: 3~4개 [{{"question":"구체적인 질문?","answer_hint":"명쾌한 결론 및 수치 포함 2~3문장 답변"}}]
 - lsi_keywords: 5개 배열
 - external_links: [{{"anchor":"","url":"https://공신력기관.go.kr","purpose":""}}] 2개
 - tags: 5개 배열
 
 JSON만 출력."""
 
-        result = self._call_gemini(system, user, max_tokens=1000, cheap=True)
+        result = self._call_gemini(system, user, max_tokens=2500, cheap=True, json_mode=True)
 
         json_match = re.search(r'\{.*\}', result, re.DOTALL)
         if json_match:
             try:
                 return json.loads(json_match.group())
-            except:
+            except Exception:
                 pass
 
         return {
-            "main_title": f"{keyword} 완벽 정리 | 꼭 알아야 할 핵심 정보",
-            "meta_description": f"{keyword}에 대한 정확하고 신뢰할 수 있는 정보를 제공합니다.",
-            "sections": [{"h2": "핵심 정보", "key_points": [keyword]}],
+            "main_title": f"2026~2027년 {keyword} 핵심 조건 및 신청·활용 실전 가이드",
+            "meta_description": f"2026년 최신 기준 {keyword} 대상 조건부터 신청 방법, 놓치기 쉬운 주의사항까지 한눈에 정리했습니다.",
+            "thumb_badge": f"{category} 핵심가이드",
+            "thumb_line1": keyword[:10],
+            "thumb_line2": "핵심 기준 총정리",
+            "thumb_sub": f"2026~2027 최신 기준 필수 체크포인트",
+            "body_card_summary": f"{keyword} 신청 전 꼭 확인해야 할 핵심 요약",
+            "sections": [{"h2": f"{keyword} 핵심 기준 정리", "key_points": [keyword], "include_table": True, "include_list": True}],
             "faq": [],
             "lsi_keywords": [keyword],
             "tags": [keyword, category]
         }
 
     def generate_article_body(self, keyword_data: dict, outline: dict) -> str:
-        """Pass 2: 본문 작성 + 인간화 통합 (Sonnet, prompt cache 적용)"""
+        """Pass 2: 본문 작성 + 인간화 통합"""
         keyword = keyword_data["keyword"]
         category = keyword_data["category"]
 
-        # 사이트별 블로거 페르소나 설정 (E-E-A-T 대응)
         if self.site == "worker":
-            persona = "당신은 근로기준법 및 직장인 복지/재테크 분야 15년 경력의 인사(HR) 전문 블로거입니다. 직장인과 근로자들에게 실질적이고 정확한 법률/혜택 정보를 이해하기 쉽게 전달합니다."
+            persona = "당신은 근로기준법 및 직장인 복지/재테크 분야 15년 경력의 인사(HR) 전문 칼럼니스트입니다. 현재 시점은 2026년 12월(2026년 연말 ~ 2027년 최신 기준)이며, 절대 2024년·2025년을 현재 연도로 쓰지 마세요."
         else:
-            persona = f"당신은 {category} 분야 15년 경력 블로거입니다."
+            persona = f"당신은 {category} 및 실생활 자산관리·건강 분야 15년 경력 전문 에디터입니다. 현재 시점은 2026년 12월(2026년 연말 ~ 2027년 최신 개정 기준)이며, 절대 2024년·2025년을 최신 연도로 표기하지 마세요."
 
         system = [
             {
@@ -271,30 +276,29 @@ JSON만 출력."""
         lsi_keywords = ", ".join(outline.get("lsi_keywords", []))
         faq_text = json.dumps(outline.get("faq", []), ensure_ascii=False)
 
-        # 이미지 HTML 템플릿들을 user 메시지로 이동 (system을 정적으로 유지하기 위함)
         image_html_1 = (
-            f'<figure style="margin:25px 0;text-align:center;">\n'
-            f'  <img src="FEATURED_IMAGE" alt="{keyword} 이미지 1" style="max-width:100%;height:auto;border-radius:8px;" />\n'
-            f'  <figcaption style="font-size:13px;color:#888;margin-top:6px;">{keyword} 관련 설명</figcaption>\n'
+            f'<figure style="margin:28px 0;text-align:center;">\n'
+            f'  <img src="FEATURED_IMAGE" alt="{keyword} 핵심 요약 가이드" style="max-width:100%;height:auto;border-radius:12px;box-shadow:0 4px 16px rgba(0,0,0,0.08);" />\n'
+            f'  <figcaption style="font-size:13px;color:#64748b;margin-top:8px;">▲ {keyword} 핵심 기준 요약 브리핑</figcaption>\n'
             f'</figure>'
         )
         image_html_2 = (
-            f'<figure style="margin:25px 0;text-align:center;">\n'
-            f'  <img src="BODY_IMAGE_1" alt="{keyword} 이미지 2" style="max-width:100%;height:auto;border-radius:8px;" />\n'
-            f'  <figcaption style="font-size:13px;color:#888;margin-top:6px;">{keyword} 상세 분석</figcaption>\n'
+            f'<figure style="margin:28px 0;text-align:center;">\n'
+            f'  <img src="BODY_IMAGE_1" alt="{keyword} 상세 체크리스트" style="max-width:100%;height:auto;border-radius:12px;box-shadow:0 4px 16px rgba(0,0,0,0.08);" />\n'
+            f'  <figcaption style="font-size:13px;color:#64748b;margin-top:8px;">▲ {keyword} 실전 확인 포인트</figcaption>\n'
             f'</figure>'
         )
         image_html_3 = (
-            f'<figure style="margin:25px 0;text-align:center;">\n'
-            f'  <img src="BODY_IMAGE_2" alt="{keyword} 이미지 3" style="max-width:100%;height:auto;border-radius:8px;" />\n'
-            f'  <figcaption style="font-size:13px;color:#888;margin-top:6px;">{keyword} 요약 정리</figcaption>\n'
+            f'<figure style="margin:28px 0;text-align:center;">\n'
+            f'  <img src="BODY_IMAGE_2" alt="{keyword} 활용 가이드" style="max-width:100%;height:auto;border-radius:12px;box-shadow:0 4px 16px rgba(0,0,0,0.08);" />\n'
+            f'  <figcaption style="font-size:13px;color:#64748b;margin-top:8px;">▲ 알아두면 유익한 {keyword} 실생활 팁</figcaption>\n'
             f'</figure>'
         )
 
         ext_links = outline.get("external_links", [])
         ext_links_text = json.dumps(ext_links, ensure_ascii=False) if ext_links else "없음"
 
-        user = f"""키워드: "{keyword}"
+        user = f"""키워드: "{keyword}" (기준 시점: 2026년 12월 ~ 2027년 최신, 2024년/2025년 언급 절대 금지)
 제목: {outline.get('main_title', '')}
 검색의도: {outline.get('search_intent', '')}
 독자: {outline.get('target_reader', '')}
@@ -318,13 +322,13 @@ LSI 키워드: {lsi_keywords}
 - 이미지 3 (다섯 번째 H2 직후 삽입):
 {image_html_3}
 
-위 내용으로 HTML 블로그 글을 작성하세요. HTML만 출력."""
+위 내용으로 2,200자 이상의 깊이 있고 가독성 뛰어난 HTML 블로그 글을 작성하세요. HTML만 출력."""
 
-        result = self._call_gemini(system, user, max_tokens=5000)
+        result = self._call_gemini(system, user, max_tokens=6000)
 
         if not result.rstrip().endswith('>'):
             print("  본문이 잘린 것 같습니다. HTML 복구 시도...")
-        return result
+        return re.sub(r'202[0-4]년', '2026년', result)
 
     def generate_focus_keywords(self, keyword: str, outline: dict) -> list:
         """포커스 키워드 3개 생성 (Haiku - 저렴)"""
@@ -370,23 +374,58 @@ JSON 배열만 출력."""
             "lsi_keywords": outline.get("lsi_keywords", [])
         }
 
+    def _make_life_inbody_ad(self, slot: str, label: str = "mid") -> str:
+        """winone-life.com 본문 중간 수동 애드센스 반응형 코드 (wpautop 줄바꿈 방지용 단일 라인)"""
+        return (
+            f'\n<div class="wl-ad-container wl-ad-{label}" style="margin:28px auto;text-align:center;clear:both;max-width:100%;overflow:hidden;">'
+            f'<span style="display:block;font-size:11px;color:#94a3b8;margin-bottom:6px;letter-spacing:0.5px;">ADVERTISEMENT</span>'
+            f'<ins class="adsbygoogle" style="display:block" data-ad-client="ca-pub-6013640549792836" data-ad-slot="{slot}" data-ad-format="auto" data-full-width-responsive="true"></ins>'
+            f'<script>(adsbygoogle = window.adsbygoogle || []).push({{}});</script>'
+            f'</div>\n'
+        )
+
+    def _build_faq_schema(self, outline: dict) -> str:
+        """구글 리치 스니펫 및 AI 검색(GEO) 인용을 위한 FAQPage JSON-LD 스키마 생성"""
+        faq_items = outline.get("faq", [])
+        if not faq_items or not isinstance(faq_items, list):
+            return ""
+        entities = []
+        for item in faq_items[:4]:
+            q = (item.get("question") or "").strip()
+            a = (item.get("answer_hint") or "").strip()
+            if q and a:
+                entities.append({
+                    "@type": "Question",
+                    "name": q,
+                    "acceptedAnswer": {
+                        "@type": "Answer",
+                        "text": a
+                    }
+                })
+        if not entities:
+            return ""
+        schema_obj = {
+            "@context": "https://schema.org",
+            "@type": "FAQPage",
+            "mainEntity": entities
+        }
+        return f'\n<script type="application/ld+json">{json.dumps(schema_obj, ensure_ascii=False)}</script>\n'
+
     def generate_article(self, keyword_data: dict, session=None) -> dict:
-        """전체 글 생성 (3단계: 아웃라인 → 본문 → 메타)
-        session: WordPressPublisher의 인증된 세션 (관련글 로딩에 사용)
-        """
+        """전체 글 생성 (아웃라인 → 본문 → 인바디 광고/스키마/추천글 결합)"""
         keyword = keyword_data["keyword"]
         category = keyword_data["category"]
 
-        print(f"  [1/3] 아웃라인 생성 중... (Haiku)")
+        print("  [1/3] 고클릭(High-CTR) 아웃라인 및 썸네일 카피 생성 중...")
         outline = self.generate_outline(keyword_data)
 
-        print(f"  [2/3] 본문 작성 중... (Sonnet)")
+        print("  [2/3] 심층 SEO/GEO 본문 작성 중...")
         body = self.generate_article_body(keyword_data, outline)
 
-        print(f"  [3/3] SEO 메타 + 포커스 키워드 생성 중... (Haiku)")
+        print("  [3/3] SEO 메타 + 본문 중간 애드센스 + FAQ 스키마 결합 중...")
         seo_meta = self.generate_seo_meta(outline, keyword)
 
-        title = self._enforce_title_number(seo_meta["title"], keyword)
+        title = self._polish_high_ctr_title(seo_meta["title"], keyword)
         seo_meta["title"] = title
         print(f"  제목: {title}")
 
@@ -397,14 +436,29 @@ JSON 배열만 출력."""
         body = body.replace("RELATED_POSTS_PLACEHOLDER", "")
         body = self._repair_html(body)
 
-        disclaimer = DISCLAIMER.get(category, DISCLAIMER["생활정보"])
-        body_section = disclaimer + "\n\n" + body
-        references = self._get_references_section(category)
+        # winone-life.com 전용: 독자 정독 구간(3번째 H2 앞, 5번째/FAQ H2 앞)에 본문 중간 애드센스 2개 자동 삽입
+        if self.site == "life":
+            h2_matches = list(re.finditer(r'<h2[^>]*>', body, flags=re.IGNORECASE))
+            if len(h2_matches) >= 3:
+                idx1 = h2_matches[2].start()
+                body = body[:idx1] + self._make_life_inbody_ad("7560847394", "mid-1") + body[idx1:]
+            h2_matches_after = list(re.finditer(r'<h2[^>]*>', body, flags=re.IGNORECASE))
+            if len(h2_matches_after) >= 5:
+                idx2 = h2_matches_after[4].start()
+                body = body[:idx2] + self._make_life_inbody_ad("8069934118", "mid-2") + body[idx2:]
 
-        print(f"  [관련글] WordPress에서 추천 글 가져오는 중...")
+        # 면책조항을 글 최상단이 아닌 하단(참고기관 직전)으로 이동하여 첫 화면 이탈률 방지 & 상단 광고 효율 극대화
+        disclaimer = DISCLAIMER.get(category, DISCLAIMER["생활정보"])
+        references = self._get_references_section(category)
+        faq_schema = self._build_faq_schema(outline)
+
+        print("  [관련글] 내부 인기글 및 자매 사이트 추천 글 가져오는 중...")
         related_posts = self._get_related_posts(keyword, category, session=session)
 
-        final_content = body_section + references + "\n" + related_posts
+        final_content = body + "\n\n" + related_posts + "\n" + disclaimer + references + faq_schema
+
+        raw_slug = outline.get("url_slug", keyword.replace(" ", "-"))
+        raw_slug = re.sub(r'202[0-5]', '2026', raw_slug)
 
         return {
             "title": seo_meta["title"],
@@ -414,22 +468,27 @@ JSON 배열만 출력."""
             "focus_keyword": keyword,
             "focus_keywords": focus_keywords,
             "focus_keywords_str": ",".join(focus_keywords),
-            "url_slug": outline.get("url_slug", keyword.replace(" ", "-")),
+            "url_slug": raw_slug,
             "category": category,
-            "lsi_keywords": seo_meta["lsi_keywords"]
+            "lsi_keywords": seo_meta["lsi_keywords"],
+            "thumb_badge": outline.get("thumb_badge", f"{category} 핵심가이드"),
+            "thumb_line1": outline.get("thumb_line1", keyword[:10]),
+            "thumb_line2": outline.get("thumb_line2", "핵심 기준 총정리"),
+            "thumb_sub": outline.get("thumb_sub", seo_meta["title"][:24]),
+            "body_card_summary": outline.get("body_card_summary", f"{keyword} 필수 체크포인트")
         }
 
     def _get_related_posts(self, keyword: str, category: str, session=None) -> str:
-        """WordPress 최근 글 3개를 가져와 추천 섹션 생성
-        session: 인증된 세션(카페24 cupid 쿠키 포함)이 있으면 그대로 사용
-        """
+        """내부 추천글 3개 + (winone-life인 경우) blog.winone-life.com 실시간 인기 이슈 2개 교차 배치"""
         wp_url = os.getenv("WP_URL", "").rstrip("/")
         username = os.getenv("WP_USERNAME")
         app_password = os.getenv("WP_APP_PASSWORD")
 
+        internal_items = ""
+        sister_items = ""
         try:
             api_url = f"{wp_url}/wp-json/wp/v2/posts"
-            params = {"per_page": 10, "status": "publish", "orderby": "date"}
+            params = {"per_page": 12, "status": "publish", "orderby": "date", "_fields": "title,link"}
 
             if session:
                 resp = session.get(api_url, params=params, timeout=10)
@@ -440,32 +499,56 @@ JSON 배열만 출력."""
                 resp = requests.get(api_url, headers=headers, params=params, timeout=10)
 
             if resp.status_code == 200:
-                posts = resp.json()
-                if posts and isinstance(posts, list):
+                posts = [p for p in resp.json() if "2024년" not in p.get("title", {}).get("rendered", "")]
+                if posts:
                     import random
-                    # 최대 10개 중 랜덤 3개 선택
                     sample = random.sample(posts, min(3, len(posts)))
-                    links_html = ""
-                    for post in sample:
-                        title = post.get("title", {}).get("rendered", "")
-                        link  = post.get("link", "")
-                        if title and link:
-                            links_html += f'<li><a href="{link}">{title}</a></li>\n'
-
-                    if links_html:
-                        print(f"  관련 글 {len(sample)}개 로딩 완료")
-                        return f"""
-<div style="background:#f0f4ff;border:1px solid #c5d0f0;padding:20px;margin:25px 0;border-radius:8px;">
-<h3 style="margin-top:0;color:#2c3e50;">📚 함께 읽으면 유용한 글</h3>
-<ul style="margin:0;padding-left:20px;line-height:2;">
-{links_html}</ul>
-<p style="margin-bottom:0;font-size:13px;color:#888;">{wp_url.replace("https://", "").replace("http://", "")}의 다른 유용한 정보들도 확인해보세요.</p>
-</div>"""
+                    for idx, post in enumerate(sample, 1):
+                        t = re.sub(r"<[^>]+>", "", post.get("title", {}).get("rendered", ""))
+                        l = post.get("link", "")
+                        if t and l:
+                            internal_items += (
+                                f'<li style="margin-bottom:10px;list-style:none;">'
+                                f'<a href="{l}" style="display:flex;justify-content:space-between;align-items:center;padding:12px 15px;background:#ffffff;border:1px solid #cbd5e1;border-radius:10px;color:#1e3a8a;font-weight:700;font-size:15px;text-decoration:none;">'
+                                f'<span><strong style="color:#2563eb;margin-right:6px;">[필독 {idx}]</strong> {t}</span>'
+                                f'<span style="color:#3b82f6;font-size:13px;white-space:nowrap;margin-left:8px;">보러가기 ➔</span>'
+                                f'</a></li>\n'
+                            )
         except Exception as e:
             print(f"  관련 글 가져오기 오류: {e}")
 
-        # 글이 없거나 실패 시 빈 섹션 반환 (메인 링크 노출 안 함)
-        return ""
+        if self.site == "life":
+            try:
+                b_resp = requests.get(
+                    "https://blog.winone-life.com/wp-json/wp/v2/posts",
+                    params={"per_page": 3, "_fields": "title,link"},
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    timeout=6
+                )
+                if b_resp.status_code == 200:
+                    for idx, bp in enumerate(b_resp.json()[:2], 1):
+                        bt = re.sub(r"<[^>]+>", "", bp.get("title", {}).get("rendered", ""))
+                        bl = bp.get("link", "")
+                        if bt and bl:
+                            sister_items += (
+                                f'<li style="margin-bottom:10px;list-style:none;">'
+                                f'<a href="{bl}" target="_blank" rel="noopener" style="display:flex;justify-content:space-between;align-items:center;padding:12px 15px;background:#fffbeb;border:1px solid #fde68a;border-radius:10px;color:#0f172a;font-weight:700;font-size:15px;text-decoration:none;">'
+                                f'<span><strong style="color:#d97706;margin-right:6px;">[화제이슈 {idx}]</strong> {bt}</span>'
+                                f'<span style="color:#b45309;font-size:13px;white-space:nowrap;margin-left:8px;">자세히 ➔</span>'
+                                f'</a></li>\n'
+                            )
+            except Exception:
+                pass
+
+        if not internal_items and not sister_items:
+            return ""
+
+        return f"""
+<div style="background:linear-gradient(135deg,#f8fafc 0%,#eff6ff 100%);border:1px solid #bfdbfe;padding:22px;margin:32px 0;border-radius:14px;box-shadow:0 2px 8px rgba(37,99,235,0.06);">
+<h3 style="margin-top:0;margin-bottom:14px;font-size:18px;color:#1e3a8a;">💡 함께 읽으면 돈과 시간을 아끼는 추천 정보</h3>
+<ul style="margin:0;padding-left:0;">
+{internal_items}{sister_items}</ul>
+</div>"""
 
     def _get_references_section(self, category: str) -> str:
         refs = {
