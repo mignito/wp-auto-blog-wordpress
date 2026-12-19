@@ -9,11 +9,13 @@ import os
 import re
 import json
 import time
+import socket
 import mimetypes
 from datetime import datetime
 from urllib.parse import urlparse
 
 import requests
+import urllib3.util.connection as urllib3_cn
 from requests.auth import HTTPBasicAuth
 from Crypto.Cipher import AES
 
@@ -38,6 +40,12 @@ class WordPressPublisher:
             "Content-Type": "application/json",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         }
+
+        # GitHub Actions(Ubuntu Azure) 등 아웃바운드 IPv6 미지원 환경에서 AAAA 레코드 접속 시 [Errno 101] 방지
+        try:
+            urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+        except Exception:
+            pass
 
         # 세션으로 쿠키 유지 + HTTPBasicAuth로 리다이렉트 후에도 인증 유지
         self.session = requests.Session()
