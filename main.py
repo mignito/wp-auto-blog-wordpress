@@ -51,38 +51,44 @@ from image_fetcher import ImageFetcher
 from wordpress_publisher import WordPressPublisher
 
 
-def get_recent_post_keywords(count: int = 50) -> list:
+def get_recent_post_keywords(count: int = 50, session=None) -> list:
     """
     WordPress에서 최근 발행된 글의 키워드/제목 목록을 가져옴 (최대 50개로 확대하여 카니발리제이션 방지)
+    - publisher.session(CUPID WAF 쿠키 포함)을 우선 재사용하여 카페24 HTML 차단 방지
     """
     wp_url = os.getenv("WP_URL", "").rstrip("/")
     username = os.getenv("WP_USERNAME")
     app_password = os.getenv("WP_APP_PASSWORD")
 
     try:
-        credentials = f"{username}:{app_password}"
-        token = base64.b64encode(credentials.encode()).decode()
-        headers = {
-            "Authorization": f"Basic {token}",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/128.0.0.0"
-        }
+        import html as _html
+        import re as _re
 
-        resp = requests.get(
-            f"{wp_url}/wp-json/wp/v2/posts",
-            headers=headers,
-            params={"per_page": min(count, 60), "status": "publish", "orderby": "date", "_fields": "title"},
-            timeout=12
-        )
-        if resp.status_code == 200:
+        api_url = f"{wp_url}/wp-json/wp/v2/posts"
+        params = {"per_page": min(count, 60), "status": "publish", "orderby": "date", "_fields": "title"}
+
+        if session is not None:
+            resp = session.get(api_url, params=params, timeout=15)
+        else:
+            credentials = f"{username}:{app_password}"
+            token = base64.b64encode(credentials.encode()).decode()
+            headers = {
+                "Authorization": f"Basic {token}",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+            }
+            resp = requests.get(api_url, headers=headers, params=params, timeout=15)
+
+        if resp.status_code == 200 and resp.text.lstrip().startswith("["):
             posts = resp.json()
             keywords = []
             for post in posts:
-                import re as _re
                 title = post.get("title", {}).get("rendered", "")
-                title = _re.sub(r"<[^>]+>", "", title)
-                keywords.append(title)
+                title = _html.unescape(_re.sub(r"<[^>]+>", "", title)).strip()
+                if title:
+                    keywords.append(title)
             print(f"  최근 {len(keywords)}개 글 제목 확인 완료")
             return keywords
+        print(f"  최근 글 확인 비정상 응답 (HTTP {resp.status_code}, 챌린지/HTML 여부 확인)")
     except Exception as e:
         print(f"  최근 글 확인 오류 (무시하고 계속): {e}")
     return []
@@ -91,27 +97,28 @@ def get_recent_post_keywords(count: int = 50) -> list:
 GENERIC_STOPWORDS = {
     "방법", "정리", "완벽", "핵심", "정보", "신청", "조건", "자격", "기준", "가이드",
     "꿀팁", "총정리", "최신", "주의사항", "확인", "비교", "절차", "계산", "조회",
-    "2024년", "2025년", "2026년", "2027년", "2026", "2027", "직장인", "모바일"
+    "혜택", "한도", "대상", "기간", "변경", "개정", "차이", "할인", "수령", "실전",
+    "2024년", "2025년", "2026년", "2027년", "2026", "2027", "직장인", "모바일", "완전"
 }
 
 
 def is_duplicate_topic(keyword: str, recent_titles: list) -> bool:
     """
     키워드가 최근 50개 글 제목과 주제가 겹치는지 정밀 확인 (키워드 카니발리제이션 원천 차단)
-    - 최근 25개 글 내에 핵심 고유 명사(예: 근로장려금, 역류성식도염, 종합소득세 등)가 1개라도 동일하면 중복 처리
-    - 최근 50개 글 내에 의미 단어 2개 이상 겹치면 중복 처리
+    - 대소문자 구분 없이 최근 25개 글 내에 핵심 고유 명사(3자 이상)가 포함되면 중복 차단
+    - 2자 이상 의미 단어(예: 배당, 연금, 청약, 대출, ISA 등) 2개 이상 겹치면 중복 차단
     """
     if not recent_titles:
         return False
 
     import re as _re
-    clean_kw = _re.sub(r"[^가-힣a-zA-Z0-9\s]", " ", keyword)
-    kw_words = [w for w in clean_kw.split() if len(w) >= 2]
-    core_nouns = [w for w in kw_words if w not in GENERIC_STOPWORDS and len(w) >= 3]
+    clean_kw = _re.sub(r"[^가-힣a-zA-Z0-9\s]", " ", keyword).lower()
+    kw_words = [w for w in clean_kw.split() if len(w) >= 2 and w not in GENERIC_STOPWORDS]
+    core_nouns = [w for w in kw_words if len(w) >= 3]
 
     for idx, title in enumerate(recent_titles):
-        clean_title = _re.sub(r"[^가-힣a-zA-Z0-9\s]", " ", title)
-        title_words = set(w for w in clean_title.split() if len(w) >= 2)
+        clean_title = _re.sub(r"[^가-힣a-zA-Z0-9\s]", " ", title).lower()
+        title_words = {w for w in clean_title.split() if len(w) >= 2 and w not in GENERIC_STOPWORDS}
 
         # 최근 25개 글 이내에 핵심 주제 명사가 그대로 포함되어 있으면 중복 차단
         if idx < 25 and core_nouns:
@@ -120,7 +127,7 @@ def is_duplicate_topic(keyword: str, recent_titles: list) -> bool:
                     print(f"  [!] 최근 25개 내 동일 핵심주제 감지 ('{cn}'): '{keyword}' <-> '{title}'")
                     return True
 
-        overlap = set(kw_words) & title_words - GENERIC_STOPWORDS
+        overlap = set(kw_words) & title_words
         if len(overlap) >= 2:
             print(f"  [!] 중복 주제 감지: '{keyword}' - '{title}' (겹치는 단어: {overlap})")
             return True
@@ -289,6 +296,7 @@ def main():
         return
 
     # Step 1: 트렌드 키워드 탐색
+    recent_titles = get_recent_post_keywords(50, session=publisher.session)
     if args.keyword:
         keyword_data = {
             "keyword": args.keyword,
@@ -301,7 +309,6 @@ def main():
         print(f"\n[수동 키워드] {args.keyword} ({args.category})")
     else:
         print("\n[Step 1] 트렌드 키워드 탐색 및 최근 50개 글 중복 검사")
-        recent_titles = get_recent_post_keywords(50)
         trend_finder = TrendFinder(site=args.site)
         ranked_keywords = trend_finder.find_ranked_keywords(recent_titles=recent_titles)
 
@@ -324,10 +331,10 @@ def main():
     print(f"  키워드: {keyword_data['keyword']} | 카테고리: {keyword_data['category']}")
     print(f"  Google 점수: {keyword_data.get('google_score', 'N/A')} | Naver 비율: {keyword_data.get('naver_ratio', 'N/A')}")
 
-    # Step 2: 콘텐츠 생성 (publisher의 인증 세션을 전달해 관련글 로딩)
+    # Step 2: 콘텐츠 생성 (publisher의 인증 세션을 전달해 관련글 로딩 및 제목 다양화)
     print("\n[Step 2] 콘텐츠 생성")
     content_gen = ContentGenerator(site=args.site)
-    article = content_gen.generate_article(keyword_data, session=publisher.session)
+    article = content_gen.generate_article(keyword_data, session=publisher.session, recent_titles=recent_titles)
     print(f"  제목: {article['title']}")
     print(f"  태그: {', '.join(article['tags'])}")
 

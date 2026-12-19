@@ -46,9 +46,22 @@ class WordPressPublisher:
         self._solve_cupid_challenge()
 
     def _solve_cupid_challenge(self):
-        """카페24 cupid.js AES 챌린지 해결 후 세션 쿠키 설정"""
+        """카페24 cupid.js AES 챌린지 해결 후 세션 쿠키 설정 (일시적 네트워크 오류 재시도 포함)"""
+        resp = None
+        for attempt in range(3):
+            try:
+                resp = self.session.get(self.wp_url + "/wp-json/wp/v2/users/me", timeout=15)
+                break
+            except requests.exceptions.RequestException as e:
+                wait = (attempt + 1) * 4
+                print(f"  [cupid] 연결 시도 {attempt + 1}/3 실패 ({e}) → {wait}초 후 재시도...")
+                time.sleep(wait)
+
+        if resp is None:
+            print("  [cupid] 챌린지 초기 접속 3회 실패")
+            return
+
         try:
-            resp = self.session.get(self.wp_url + "/wp-json/wp/v2/users/me", timeout=15)
             if "cupid.js" not in resp.text:
                 return  # 챌린지 없음
 
@@ -100,24 +113,32 @@ class WordPressPublisher:
             print(f"  [cupid] 챌린지 해결 오류: {e}")
 
     def _get(self, url, **kwargs):
-        """GET 요청 (연결 끊김 시 1회 재시도)"""
-        for attempt in range(2):
+        """GET 요청 (연결 끊김·타임아웃·일시적 5xx 시 최대 3회 재시도)"""
+        for attempt in range(3):
             try:
-                return self.session.get(url, **kwargs)
-            except requests.exceptions.ConnectionError:
-                if attempt == 0:
-                    time.sleep(2)
+                resp = self.session.get(url, **kwargs)
+                if resp.status_code in (502, 503, 504) and attempt < 2:
+                    time.sleep((attempt + 1) * 3)
+                    continue
+                return resp
+            except requests.exceptions.RequestException:
+                if attempt < 2:
+                    time.sleep((attempt + 1) * 4)
                     continue
                 raise
 
     def _post(self, url, **kwargs):
-        """POST 요청 (연결 끊김 시 1회 재시도)"""
-        for attempt in range(2):
+        """POST 요청 (연결 끊김·타임아웃·일시적 5xx 시 최대 3회 재시도)"""
+        for attempt in range(3):
             try:
-                return self.session.post(url, **kwargs)
-            except requests.exceptions.ConnectionError:
-                if attempt == 0:
-                    time.sleep(2)
+                resp = self.session.post(url, **kwargs)
+                if resp.status_code in (502, 503, 504) and attempt < 2:
+                    time.sleep((attempt + 1) * 3)
+                    continue
+                return resp
+            except requests.exceptions.RequestException:
+                if attempt < 2:
+                    time.sleep((attempt + 1) * 4)
                     continue
                 raise
 

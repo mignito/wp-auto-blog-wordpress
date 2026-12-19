@@ -138,7 +138,7 @@ class ImageFetcher:
             theme = self._get_theme(category, title_full)
 
             badge_text = _strip_emojis(meta.get("thumb_badge")) or theme["default_badge"]
-            line1 = _strip_emojis(meta.get("thumb_line1")) or _strip_emojis(keyword_ko)[:11]
+            line1 = _strip_emojis(meta.get("thumb_line1")) or _strip_emojis(keyword_ko)[:12]
             line2 = _strip_emojis(meta.get("thumb_line2")) or "핵심 기준 총정리"
             sub_text = _strip_emojis(meta.get("thumb_sub")) or title_full[:26]
             brand_label = "WINONE WORKER" if self.site == "worker" else "WINONE LIFE"
@@ -148,18 +148,20 @@ class ImageFetcher:
             base = ImageEnhance.Color(base).enhance(1.12)
             base = ImageEnhance.Contrast(base).enhance(1.06)
 
-            # 상단 사진 시인성 유지 + 하단 진한 매거진 그라데이션 오버레이
+            # 상단 배지 보호용 약한 비네트 + 사진 시인성 유지 + 하단 진한 매거진 그라데이션 오버레이
             overlay = Image.new("RGBA", (1280, 720), (0, 0, 0, 0))
             ov_draw = ImageDraw.Draw(overlay)
             pr, pg, pb = theme["panel"]
             for y in range(720):
                 ratio = y / 719.0
-                if ratio < 0.42:
-                    alpha = int(45 + ratio * 95)
+                if ratio < 0.18:
+                    alpha = int(125 - (ratio / 0.18) * 75)
+                elif ratio < 0.42:
+                    alpha = int(48 + ((ratio - 0.18) / 0.24) * 52)
                 elif ratio < 0.60:
-                    alpha = int(85 + ((ratio - 0.42) / 0.18) * 135)
+                    alpha = int(100 + ((ratio - 0.42) / 0.18) * 125)
                 else:
-                    alpha = int(220 + ((ratio - 0.60) / 0.40) * 28)
+                    alpha = int(225 + ((ratio - 0.60) / 0.40) * 23)
                 ov_draw.line([(0, y), (1280, y)], fill=(pr, pg, pb, min(alpha, 248)))
 
             # 외곽 액센트 프레임
@@ -331,45 +333,17 @@ class ImageFetcher:
 
         raw_candidates = []
 
-        # 1순위: Imagen
-        if self.client:
-            prompt = (
-                f"A high-quality, professional, clean editorial photography representing '{query}' in the theme of '{category}'. "
-                f"Modern Korean lifestyle/financial magazine aesthetic, 16:9 aspect ratio, no text, no watermark."
-            )
-            try:
-                result = self.client.models.generate_images(
-                    model='imagen-4.0-generate-001',
-                    prompt=prompt,
-                    config=dict(number_of_images=count, aspect_ratio='16:9', output_mime_type='image/png')
-                )
-                if result.generated_images and len(result.generated_images) >= count:
-                    os.makedirs("images", exist_ok=True)
-                    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                    for i, gen_img in enumerate(result.generated_images):
-                        p = f"images/raw_gen_{ts}_{i+1}.png"
-                        with open(p, "wb") as f:
-                            f.write(gen_img.image.image_bytes)
-                        raw_candidates.append({
-                            "local_path": p,
-                            "photographer": "WinOne Editorial",
-                            "alt": f"{keyword_display} 관련 이미지 {i+1}",
-                            "source": "Editorial AI"
-                        })
-            except Exception as e:
-                print(f"  Imagen 스킵 → 고화질 스톡 사진 + 한글 매거진 카드 합성 진행 ({str(e)[:50]})")
+        # 1순위: Pexels HD (전용 주제 쿼리 + 카테고리 확장 검색으로 고화질 실사 확보)
+        if self.pexels_key:
+            raw_candidates.extend(self._pexels_multi(query, category, count))
 
-        # 2순위: Pexels HD
-        if len(raw_candidates) < count and self.pexels_key:
-            raw_candidates.extend(self._pexels_multi(query, category, count - len(raw_candidates)))
-
-        # 3순위: Picsum 보충
+        # 2순위: Picsum 보충
         if len(raw_candidates) < count:
             raw_candidates.extend(self._picsum_multi(query or category, count - len(raw_candidates)))
 
         raw_candidates = raw_candidates[:count]
 
-        # 한글 매거진 카드 합성 적용 (1번: 대표 썸네일 카드, 2번: 본문 핵심체크 배너 카드)
+        # 한글 매거진 카드 합성 및 16:9 리사이즈 최적화 (1번: 대표 썸네일 카드, 2번: 본문 요약 배너 카드, 3번: 16:9 실사 최적화)
         img_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "images")
         os.makedirs(img_dir, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -387,6 +361,15 @@ class ImageFetcher:
                 if self.compose_body_card(img_bytes, body_path, category, keyword_display, article_meta):
                     item["local_path"] = body_path
                     print(f"  ✓ [본문 카드] 핵심 체크포인트 배너 이미지 합성 완료: {body_path}")
+            elif idx == 2:
+                try:
+                    detail_path = os.path.join(img_dir, f"detail_photo_{ts}.jpg")
+                    base = self._center_crop(Image.open(io.BytesIO(img_bytes)), 1200, 675)
+                    base.save(detail_path, format="JPEG", quality=88, optimize=True)
+                    item["local_path"] = detail_path
+                    print(f"  ✓ [본문 실사 3] 16:9 고화질 리사이즈 최적화 완료: {detail_path}")
+                except Exception:
+                    pass
 
         return raw_candidates
 

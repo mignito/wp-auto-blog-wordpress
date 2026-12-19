@@ -5,6 +5,7 @@
 """
 
 import os
+import re
 import json
 import random
 import requests
@@ -154,7 +155,12 @@ class TrendFinder:
 
             print("  Gemini를 이용해 고단가(High-CPC) 비중복 롱테일 시드 키워드를 동적 생성 중...")
             response = None
-            for m_name in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
+            for m_name in (
+                "gemini-2.5-flash",
+                "gemini-3-flash-preview",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite-preview",
+            ):
                 try:
                     response = self.client.models.generate_content(
                         model=m_name,
@@ -166,7 +172,7 @@ class TrendFinder:
                     )
                     break
                 except Exception as inner_e:
-                    print(f"  [시드생성] {m_name} 재시도 전환: {inner_e}")
+                    print(f"  [시드생성] {m_name} 재시도 전환: {str(inner_e)[:80]}")
                     time.sleep(3)
 
             if not response:
@@ -187,37 +193,77 @@ class TrendFinder:
             return None
 
     def get_google_trend_score(self, keyword: str) -> int:
-        """Google Trends에서 키워드 관심도 점수 가져오기"""
+        """Google Trends에서 키워드 관심도 점수 가져오기 (핵심 2어절 우선 조회로 0점/타임아웃 최소화)"""
+        query_kw = self._extract_search_core(keyword)
         for attempt in range(2):
             try:
                 self.pytrends.build_payload(
-                    kw_list=[keyword],
+                    kw_list=[query_kw],
                     cat=0,
                     timeframe='now 7-d',
                     geo='KR'
                 )
                 data = self.pytrends.interest_over_time()
-                if data.empty:
-                    return random.randint(20, 60)
-                score = int(data[keyword].mean())
-                time.sleep(3)  # 레이트 제한 방지 (3초)
-                return score
+                if data.empty or query_kw not in data:
+                    return random.randint(25, 65)
+                score = int(data[query_kw].mean())
+                time.sleep(2)
+                return max(score, 15)
             except Exception as e:
                 err_str = str(e)
                 if "429" in err_str:
                     if attempt == 0:
-                        print(f"  Google Trends 429 제한 → 15초 대기 후 재시도...")
-                        time.sleep(15)
+                        print(f"  Google Trends 429 제한 → 10초 대기 후 재시도...")
+                        time.sleep(10)
                     else:
-                        print(f"  Google Trends 429 재시도 실패 → 랜덤 점수 사용")
-                        return random.randint(20, 60)
+                        print(f"  Google Trends 429 재시도 실패 → 기본 점수 사용")
+                        return random.randint(25, 65)
                 else:
-                    print(f"Google Trends 오류 ({keyword}): {e}")
-                    return random.randint(20, 60)
-        return random.randint(20, 60)
+                    print(f"Google Trends 오류 ({query_kw}): {e}")
+                    return random.randint(25, 65)
+        return random.randint(25, 65)
+
+    def _extract_search_core(self, keyword: str) -> str:
+        """5~7어절 롱테일 키워드에서 네이버/구글 트렌드 조회용 핵심 2어절 추출"""
+        stop = {
+            "방법", "정리", "완벽", "핵심", "정보", "신청", "조건", "자격", "기준",
+            "가이드", "꿀팁", "총정리", "최신", "주의사항", "확인", "비교", "절차",
+            "계산", "조회", "방법과", "신청방법", "신청자격", "이유", "차이",
+            "2024", "2025", "2026", "2027", "2024년", "2025년", "2026년", "2027년"
+        }
+        tokens = [t for t in re.sub(r"[^가-힣a-zA-Z0-9\s]", " ", keyword).split() if len(t) >= 2 and t not in stop]
+        if len(tokens) >= 2:
+            return f"{tokens[0]} {tokens[1]}"
+        return tokens[0] if tokens else keyword[:12]
+
+    def _naver_query_variants(self, keyword: str) -> list:
+        """롱테일 키워드에 대한 DataLab 검색어 변형 목록 (전체 키워드 + 핵심 2어절 + 핵심명사)"""
+        stop = {
+            "방법", "정리", "완벽", "핵심", "정보", "신청", "조건", "자격", "기준",
+            "가이드", "꿀팁", "총정리", "최신", "주의사항", "확인", "비교", "절차",
+            "계산", "조회", "방법과", "신청방법", "신청자격", "혜택", "한도", "대상",
+            "2024", "2025", "2026", "2027", "2024년", "2025년", "2026년", "2027년"
+        }
+        tokens = [t for t in re.sub(r"[^가-힣a-zA-Z0-9\s]", " ", keyword).split() if len(t) >= 2 and t not in stop]
+        variants = []
+        if len(tokens) >= 2:
+            variants.append(f"{tokens[0]} {tokens[1]}")
+            variants.append(f"{tokens[0]}{tokens[1]}")
+        if tokens and len(tokens[0]) >= 3:
+            variants.append(tokens[0])
+        elif tokens:
+            variants.append(" ".join(tokens[:2]))
+        if keyword not in variants:
+            variants.append(keyword)
+        # 중복 제거 (최대 5개)
+        deduped = []
+        for v in variants:
+            if v and v not in deduped:
+                deduped.append(v)
+        return deduped[:5]
 
     def get_naver_search_volume(self, keyword: str) -> dict:
-        """Naver DataLab에서 키워드 검색량 가져오기"""
+        """Naver DataLab에서 핵심 키워드 검색량 상대지수 조회"""
         if not self.naver_client_id or not self.naver_client_secret:
             return {"ratio": random.randint(20, 80)}
 
@@ -234,7 +280,7 @@ class TrendFinder:
             "startDate": start_date,
             "endDate": end_date,
             "timeUnit": "week",
-            "keywordGroups": [{"groupName": keyword, "keywords": [keyword]}]
+            "keywordGroups": [{"groupName": keyword[:20], "keywords": self._naver_query_variants(keyword)}]
         }
 
         try:
@@ -244,19 +290,79 @@ class TrendFinder:
                 results = data.get("results", [{}])[0].get("data", [])
                 if results:
                     avg_ratio = sum(r["ratio"] for r in results) / len(results)
-                    return {"ratio": avg_ratio}
+                    return {"ratio": round(avg_ratio, 1)}
             return {"ratio": 0}
         except Exception as e:
             print(f"Naver DataLab 오류 ({keyword}): {e}")
             return {"ratio": random.randint(20, 80)}
 
+    def _batch_naver_ratios(self, keywords: list) -> dict:
+        """최대 4개 후보씩 기준 키워드('연말정산')와 함께 DataLab에 조회하여 실질 상대 검색 수요 비교"""
+        scores = {}
+        if not self.naver_client_id or not self.naver_client_secret or not keywords:
+            for kw in keywords:
+                scores[kw] = random.randint(25, 75)
+            return scores
+
+        end_date = datetime.now().strftime("%Y-%m-%d")
+        start_date = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
+        url = "https://openapi.naver.com/v1/datalab/search"
+        headers = {
+            "X-Naver-Client-Id": self.naver_client_id,
+            "X-Naver-Client-Secret": self.naver_client_secret,
+            "Content-Type": "application/json"
+        }
+        anchor = {"groupName": "__ANCHOR__", "keywords": ["연말정산", "대출"]}
+
+        for i in range(0, len(keywords), 4):
+            chunk = keywords[i:i+4]
+            groups = [anchor] + [
+                {"groupName": kw, "keywords": self._naver_query_variants(kw)}
+                for kw in chunk
+            ]
+            try:
+                resp = requests.post(
+                    url,
+                    headers=headers,
+                    json={"startDate": start_date, "endDate": end_date, "timeUnit": "week", "keywordGroups": groups},
+                    timeout=10
+                )
+                if resp.status_code == 200:
+                    res_list = resp.json().get("results", [])
+                    anchor_data = next((r.get("data", []) for r in res_list if r.get("title") == "__ANCHOR__"), [])
+                    anchor_avg = (sum(d["ratio"] for d in anchor_data) / len(anchor_data)) if anchor_data else 50.0
+                    for r in res_list:
+                        title = r.get("title", "")
+                        if title == "__ANCHOR__":
+                            continue
+                        pts = r.get("data", [])
+                        raw_avg = (sum(d["ratio"] for d in pts) / len(pts)) if pts else 0.0
+                        # 기준어 대비 0~100 스케일로 보정 (너무 작은 0.x도 최소 변별력 유지)
+                        rel = round(min(100.0, (raw_avg / max(anchor_avg, 1.0)) * 65.0), 1)
+                        scores[title] = rel
+            except Exception as e:
+                print(f"Naver DataLab 배치 오류: {e}")
+
+        for kw in keywords:
+            if kw not in scores:
+                scores[kw] = self.get_naver_search_volume(kw).get("ratio", 0)
+        return scores
+
     def get_rising_queries(self) -> list:
-        """Google Trends 급상승 검색어 가져오기"""
+        """Google Trends 대한민국 실시간 급상승 검색어 RSS 조회"""
         try:
-            rising = self.pytrends.trending_searches(pn='south_korea')
-            return rising[0].tolist()[:10]
-        except:
-            return []
+            resp = requests.get(
+                "https://trends.google.co.kr/trending/rss?geo=KR",
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                timeout=8
+            )
+            if resp.status_code == 200 and "<item>" in resp.text:
+                titles = re.findall(r"<item>[\s\S]*?<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", resp.text)
+                cleaned = [t.strip() for t in titles if t.strip()]
+                return cleaned[:12]
+        except Exception:
+            pass
+        return []
 
     def find_ranked_keywords(self, recent_titles: list = None) -> list:
         """
@@ -273,7 +379,7 @@ class TrendFinder:
         # 1. Gemini 동적 키워드 생성 시도 (최근 발행글 전달하여 중복 원천 방지)
         dynamic_seeds = self.generate_dynamic_seeds(recent_titles=recent_titles)
 
-        # 2. 동적 키워드가 있으면 우선 사용 + 정적 풀에서도 일부 혼합하여 후보 다양성 확보
+        # 2. 동적 키워드가 있으면 우선 사용, 실패 시 정적 풀 폴백
         if dynamic_seeds:
             for category, items in dynamic_seeds.items():
                 safe_items = []
@@ -305,36 +411,48 @@ class TrendFinder:
                         "category": category
                     })
 
-        # 점수 계산 (최대 10개 후보 평가하여 비중복 선택폭 확대, Naver DataLab 우선 활용)
+        # Google 실시간 급상승 중 고단가/실생활 연관 이슈 최대 1건 후보 편입 (winone-life.com 한정)
+        if self.site == "life" and rising:
+            money_health_re = re.compile(r"연말정산|금리|대출|주식|배당|환율|청약|지원금|환급|건보료|연금|독감|폐렴|백신|보험|전세|부동산|물가|세금")
+            for rt in rising:
+                if money_health_re.search(rt):
+                    cat = "의학/건강" if re.search(r"독감|폐렴|백신|질환|병원", rt) else "금융"
+                    candidates.append({
+                        "keyword": f"{rt} 핵심 조건 및 실생활 영향 정리",
+                        "keyword_en": KEYWORD_TO_ENGLISH.get(cat, "finance news"),
+                        "category": cat
+                    })
+                    break
+
+        # 점수 계산 (최대 10개 후보 평가, Naver DataLab 상대 검색량 배치 조회)
         scored = []
         sample_candidates = random.sample(candidates, min(10, len(candidates)))
+        naver_scores = self._batch_naver_ratios([c["keyword"] for c in sample_candidates])
 
         for idx, item in enumerate(sample_candidates):
             kw = item["keyword"]
             print(f"  점수 계산 중: {kw}")
             # 상위 4개만 pytrends 호출하여 429 지연 방지
-            google_score = self.get_google_trend_score(kw) if idx < 4 else random.randint(45, 80)
-            naver_data = self.get_naver_search_volume(kw)
-            naver_ratio = naver_data.get("ratio", 0)
+            google_score = self.get_google_trend_score(kw) if idx < 4 else random.randint(45, 75)
+            naver_ratio = naver_scores.get(kw, 0)
 
-            # 금융/세금/지원금 고단가 키워드 소폭 우대
-            cpc_bonus = 12 if item["category"] == "금융" else 6
-            total_score = (google_score * 0.45) + (naver_ratio * 0.55) + cpc_bonus
+            # 금융/세금/지원금 고단가 키워드 우대 + 카테고리 순환 균형
+            cpc_bonus = 12 if item["category"] == "금융" else (9 if item["category"] == "의학/건강" else 6)
+            total_score = (google_score * 0.40) + (naver_ratio * 0.60) + cpc_bonus
             scored.append({
                 "keyword": kw,
                 "keyword_en": item.get("keyword_en") or KEYWORD_TO_ENGLISH.get(item["category"], "finance health"),
                 "category": item["category"],
                 "google_score": google_score,
                 "naver_ratio": naver_ratio,
-                "total_score": total_score
+                "total_score": round(total_score, 1)
             })
-            time.sleep(0.3)
 
         scored.sort(key=lambda x: x["total_score"], reverse=True)
 
         print("트렌드 후보 순위:")
         for i, item in enumerate(scored[:6], 1):
-            print(f"  {i}위: {item['keyword']} (점수: {item['total_score']:.1f})")
+            print(f"  {i}위: {item['keyword']} (점수: {item['total_score']:.1f}, Naver: {item['naver_ratio']})")
 
         return scored
 

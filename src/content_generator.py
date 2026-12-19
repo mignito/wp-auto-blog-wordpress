@@ -52,7 +52,7 @@ class ContentGenerator:
 - 첫 문단 10% 이내 키워드 자연 배치
 - 키워드 밀도 1.5~2.5% (15~20회)
 - <strong> 태그로 키워드 강조 3회 이상
-- 외부 링크: 제공된 외부 링크 목록의 URL과 앵커 텍스트를 활용하여 2개 이상 본문에 자연스럽게 DoFollow 링크로 삽입하십시오. 링크는 정보의 근거를 보강하는 인라인 인용 형태로 구성하십시오. (예: "국세청의 [양도세 세율 안내](URL)에 따르면...")
+- 외부 링크: 제공된 외부 링크 목록의 URL과 앵커 텍스트를 활용하여 2개 이상 본문에 자연스럽게 DoFollow 링크로 삽입하십시오. 링크는 정보의 근거를 보강하는 인라인 인용 형태로 구성하십시오. (예: 국세청의 <a href="https://www.nts.go.kr" target="_blank" rel="noopener">양도세 세율 안내</a>에 따르면...)
 - 내부 링크: 가짜 내부 링크(예: /관련글/)는 웹사이트 크롤링 에러(404)를 유발하여 SEO 감점 요인이 되므로 절대 본문에 직접 작성하지 마십시오. (하단에 관련 글 섹션이 시스템에서 자동 추가됩니다.)
 - 총 분량: 1500~2000자
 
@@ -90,7 +90,12 @@ HTML만 출력."""
         self.client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
         self.model = "gemini-2.5-flash"
         self.cheap_model = "gemini-2.5-flash"
-        self.fallback_models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.1-flash-lite"]
+        self.fallback_models = [
+            "gemini-2.5-flash",
+            "gemini-3-flash-preview",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite-preview",
+        ]
 
     def _call_gemini(self, system_prompt, user_prompt: str, max_tokens: int = 5000, cheap: bool = False, json_mode: bool = False) -> str:
         """Gemini API 호출 (503/429 발생 시 다중 모델 자동 폴백 및 재시도)"""
@@ -157,11 +162,26 @@ HTML만 출력."""
                         raise
         raise last_error
 
-    def _polish_high_ctr_title(self, title: str, keyword: str) -> str:
-        """과거 연도(2023~2025) 오표기를 2026~2027년으로 보정하고 클릭률 높은 제목 유지"""
+    def _polish_high_ctr_title(self, title: str, keyword: str, recent_titles: list = None) -> str:
+        """과거 연도(2020~2025) 오표기 보정 + 최근 제목과 어미 중복 시 클릭 훅 다양화"""
+        import random
         clean = re.sub(r'202[0-5]년', '2026년', (title or '').strip())
         if len(clean) < 12:
-            clean = f"2026년 {keyword} 핵심 기준 및 신청·활용 가이드"
+            clean = f"{keyword} 신청 조건 및 환급 혜택 핵심 확인법"
+
+        if recent_titles:
+            recent_endings = {t.strip()[-7:] for t in recent_titles[:10] if len(t.strip()) >= 10}
+            if clean[-7:] in recent_endings:
+                clean = re.sub(r'(?:실전\s*가이드|핵심\s*가이드|총정리|완벽\s*정리)$', '', clean).rstrip(' ,|·:-')
+                alt_tails = [
+                    "모르면 손해 보는 핵심 체크포인트",
+                    "탈락 피하는 실전 신청 조건",
+                    "지금 바로 확인할 금액과 예외 기준",
+                    "대상자별 유리한 선택 방법"
+                ]
+                chosen = next((t for t in alt_tails if t[-7:] not in recent_endings), random.choice(alt_tails))
+                if len(clean) + len(chosen) + 2 <= 62:
+                    clean = f"{clean}, {chosen}"
         return clean
 
     def _repair_html(self, html: str) -> str:
@@ -178,6 +198,14 @@ HTML만 출력."""
             closes = html.count(f'</{tag}>')
             for _ in range(opens - closes):
                 html += f'</{tag}>'
+        # 모바일 가독성: <table>을 가로 스크롤 래퍼로 감싸고 헤더 대비 강화 (아직 래퍼 없는 표 대상)
+        html = re.sub(
+            r'<table(?![^>]*kb-wrapped)([^>]*)>',
+            r'<div class="wl-table-scroll" style="overflow-x:auto;-webkit-overflow-scrolling:touch;margin:20px 0;"><table data-wl-wrapped="1"\1>',
+            html,
+            flags=re.IGNORECASE,
+        )
+        html = re.sub(r'</table>', '</table></div>', html, flags=re.IGNORECASE)
         return html
 
     def _clean_response(self, text: str) -> str:
@@ -186,37 +214,54 @@ HTML만 출력."""
         text = re.sub(r'\s*```$', '', text.strip())
         text = re.sub(r'```html', '', text)
         text = re.sub(r'```', '', text)
-        
-        # DOCTYPE, html, head, body 랩퍼 태그 제거 (워드프레스 삽입 최적화)
+
+        # DOCTYPE, html, head, body, 중첩 article 랩퍼 태그 제거 (워드프레스 테마와 충돌 방지)
         text = re.sub(r'<!DOCTYPE[^>]*>', '', text, flags=re.IGNORECASE)
         text = re.sub(r'</?html[^>]*>', '', text, flags=re.IGNORECASE)
         text = re.sub(r'<head>[\s\S]*?</head>', '', text, flags=re.IGNORECASE)
         text = re.sub(r'</?body[^>]*>', '', text, flags=re.IGNORECASE)
-        
+        text = re.sub(r'</?article[^>]*>', '', text, flags=re.IGNORECASE)
+
         return text.strip()
 
-    def generate_outline(self, keyword_data: dict) -> dict:
+    def generate_outline(self, keyword_data: dict, recent_titles: list = None) -> dict:
         """Pass 1: High-CTR SEO/GEO 아웃라인 및 썸네일 카피 생성"""
+        import random
         keyword = keyword_data["keyword"]
         category = keyword_data["category"]
+
+        hook_styles = [
+            "손해·불이익·탈락 방지 경고형 (예: '이 조건 모르면 수십만 원 손해 / 자격 탈락')",
+            "구체적 수치·금액·절세 한도 강조형 (예: '연 최대 OOO만 원, OO% 절감 기준')",
+            "신청 기간·기한·지금 해야 할 행동 유도형 (예: '마감 전 꼭 챙겨야 할 신청 절차')",
+            "대상자·유불리 비교 분석형 (예: '직장인 vs 프리랜서 / OO 가입자별 유리한 선택')",
+            "오해와 팩트 반전·예외 조항 짚어주기형 (예: '다들 착각하는 OO 기준, 실제 예외 조건은')"
+        ]
+        chosen_hook = random.choice(hook_styles)
+
+        avoid_endings = ""
+        if recent_titles:
+            samples = "\n".join(f"- {t}" for t in recent_titles[:8])
+            avoid_endings = f"\n[최근 발행 제목 — 아래 제목과 똑같은 말미('~실전 가이드', '~총정리' 등) 반복 금지!]\n{samples}\n"
 
         system = """대한민국 최상위 포털(네이버·구글·디스커버) 및 AI 검색(GEO) 전문 수석 에디터입니다. 반드시 유효한 JSON 형식으로만 응답하세요.
 핵심 원칙:
 1. 현재 시점은 2026년 12월(2026년 연말 ~ 2027년 최신 기준)입니다. 절대 2024년, 2025년 같은 과거 연도를 제목이나 본문에 쓰지 마세요!
-2. main_title은 검색창에서 보자마자 클릭할 수밖에 없도록 포커스 키워드를 맨 앞(15자 이내)에 두고, 구체적 금액·수치·대상·숨은 혜택·실전 해결책 훅을 결합하세요 ('8단계로 쉽게 정리' 같은 기계적 교과서 제목 금지!).
+2. main_title은 검색창에서 보자마자 클릭할 수밖에 없도록 포커스 키워드를 맨 앞(15자 이내)에 두고, 구체적 금액·수치·대상·숨은 혜택·손해방지 훅을 결합하세요 ('~실전 가이드', '~완벽 정리', '8단계로 쉽게 정리' 같은 상투적 어미 반복 금지!).
 3. 썸네일 문구(thumb_badge, thumb_line1, thumb_line2, thumb_sub)에는 이모지(🔥 등)를 절대 넣지 말고 순수 한글·숫자·기호만 작성하세요."""
 
         user = f"""키워드: "{keyword}" (카테고리: {category}, 기준 시점: 2026년 12월 ~ 2027년 최신)
+이번 글 제목 훅 스타일: {chosen_hook}{avoid_endings}
 
 클릭률(CTR)과 체류시간을 극대화하는 아웃라인을 JSON으로 작성하세요:
-- main_title: 포커스 키워드 앞배치 + 구체적 혜택/금액/핵심기준 훅 (38~54자, 2024년/2025년 절대 금지)
+- main_title: 포커스 키워드 앞배치 + 이번 글 훅 스타일 반영한 참신한 고클릭 제목 (36~54자, 2024년/2025년 절대 금지)
 - meta_description: 핵심 결론·수치·포커스 키워드 포함 (130~155자)
 - url_slug: 깔끔한 영문 하이픈 슬러그 (45자 이하, 연도 불필요시 생략 또는 2026/2027 사용)
 - search_intent: 정보형/거래형/실전행동형
 - target_reader: 주요 독자층
-- thumb_badge: 8자 이내 카테고리 배지 (이모지 금지! 예: "금융·절세 핵심가이드", "정부지원금 필수체크", "전문의학 건강브리핑")
+- thumb_badge: 8자 이내 카테고리 배지 (이모지 금지! 예: "금융·절세 핵심", "지원금 필수체크", "건강 필수정보")
 - thumb_line1: 10자 이내 1줄차 핵심 주제어 (이모지 금지! 예: "연말정산 월세공제")
-- thumb_line2: 11자 이내 2줄차 강렬한 혜택·숫자·반전 훅 (이모지 금지! 예: "최대 170만원 환급법")
+- thumb_line2: 11자 이내 2줄차 강렬한 혜택·숫자·반전 훅 (이모지 금지! 예: "최대 170만원 환급")
 - thumb_sub: 24자 내외 하단 보조 요약문 (이모지 금지!)
 - body_card_summary: 26자 내외 본문 요약 카드 핵심 한줄 (이모지 금지!)
 - sections: 5~6개 [{{"h2":"","key_points":[],"include_table":bool,"include_list":bool}}]
@@ -411,13 +456,13 @@ JSON 배열만 출력."""
         }
         return f'\n<script type="application/ld+json">{json.dumps(schema_obj, ensure_ascii=False)}</script>\n'
 
-    def generate_article(self, keyword_data: dict, session=None) -> dict:
+    def generate_article(self, keyword_data: dict, session=None, recent_titles: list = None) -> dict:
         """전체 글 생성 (아웃라인 → 본문 → 인바디 광고/스키마/추천글 결합)"""
         keyword = keyword_data["keyword"]
         category = keyword_data["category"]
 
         print("  [1/3] 고클릭(High-CTR) 아웃라인 및 썸네일 카피 생성 중...")
-        outline = self.generate_outline(keyword_data)
+        outline = self.generate_outline(keyword_data, recent_titles=recent_titles)
 
         print("  [2/3] 심층 SEO/GEO 본문 작성 중...")
         body = self.generate_article_body(keyword_data, outline)
@@ -425,7 +470,7 @@ JSON 배열만 출력."""
         print("  [3/3] SEO 메타 + 본문 중간 애드센스 + FAQ 스키마 결합 중...")
         seo_meta = self.generate_seo_meta(outline, keyword)
 
-        title = self._polish_high_ctr_title(seo_meta["title"], keyword)
+        title = self._polish_high_ctr_title(seo_meta["title"], keyword, recent_titles=recent_titles)
         seo_meta["title"] = title
         print(f"  제목: {title}")
 
@@ -545,7 +590,7 @@ JSON 배열만 출력."""
 
         return f"""
 <div style="background:linear-gradient(135deg,#f8fafc 0%,#eff6ff 100%);border:1px solid #bfdbfe;padding:22px;margin:32px 0;border-radius:14px;box-shadow:0 2px 8px rgba(37,99,235,0.06);">
-<h3 style="margin-top:0;margin-bottom:14px;font-size:18px;color:#1e3a8a;">💡 함께 읽으면 돈과 시간을 아끼는 추천 정보</h3>
+<div style="margin-top:0;margin-bottom:14px;font-size:18px;font-weight:800;color:#1e3a8a;">💡 함께 읽으면 돈과 시간을 아끼는 추천 정보</div>
 <ul style="margin:0;padding-left:0;">
 {internal_items}{sister_items}</ul>
 </div>"""
