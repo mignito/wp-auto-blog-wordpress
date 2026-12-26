@@ -300,7 +300,7 @@ class WordPressPublisher:
         return None
 
     def resolve_smart_category_id(self, article: dict) -> int:
-        """winone-life.com인 경우 주제별 전문 SEO 카테고리로 자동 분배, 그 외 사이트는 기존 카테고리 유지"""
+        """사이트별(winone-life / winone-worker) 주제에 맞는 전문 SEO 카테고리로 자동 분배"""
         title = article.get("title", "")
         cat = article.get("category", "")
         if "winone-life.com" in self.wp_url and "blog." not in self.wp_url:
@@ -313,6 +313,14 @@ class WordPressPublisher:
             if "금융" in cat or re.search(r"대출|금리|보험|ISA|IRP|ETF|청약|신용|채무|카드|예금|적금|투자|배당|연금|건보료|피부양자", title):
                 return 326  # 금융·대출·투자
             return 329      # 생활·꿀팁
+
+        if "winone-worker.com" in self.wp_url:
+            if "의학" in cat or "건강" in cat or re.search(r"증상|치료|질환|병원|검진|접종|실손|건강보험", title) and not re.search(r"자격득실|피부양자|가입", title):
+                return 11   # 건강
+            if "금융" in cat or re.search(r"대출|금리|보험|ISA|IRP|ETF|청약|신용|채무|카드|예금|적금|투자|배당|연금|세금|절세|연말정산|소득공제|세액공제|스톡옵션|퇴직금|피부양자|체납|위택스", title):
+                return 62   # 금융
+            return 61       # 생활정보 (근로·지원금·행정)
+
         return self.get_category_id("기타정보")
 
     def set_rankmath_seo(self, post_id: int, post_url: str, article: dict):
@@ -441,10 +449,11 @@ class WordPressPublisher:
 
         # 본문의 이미지 플레이스홀더를 실제 업로드된 이미지 URL로 교체
         content = article["content"]
-        
-        # 1. FEATURED_IMAGE 치환
+        is_worker = "winone-worker.com" in self.wp_url
+
+        # 1. FEATURED_IMAGE 치환 (winone-worker는 테마가 글 상단에 특성 이미지를 이미 노출하므로 본문 상단 중복 제거)
         url_1 = uploaded_urls[0] if len(uploaded_urls) >= 1 else ""
-        if url_1:
+        if url_1 and not is_worker:
             content = content.replace('FEATURED_IMAGE', url_1)
         else:
             content = re.sub(r'<figure[^>]*>[\s\S]*?FEATURED_IMAGE[\s\S]*?</figure>', '', content)
@@ -558,13 +567,25 @@ class WordPressPublisher:
 
     def create_essential_pages(self):
         """애드센스 승인 필수 4대 페이지 자동 생성 (없을 경우에만)"""
+        is_worker = "winone-worker.com" in self.wp_url
+        about_heading = "지식의 등대 매체 소개" if is_worker else "WinOne 매체 소개"
+        about_lead = (
+            "지식의 등대는 직장인과 근로자를 위한 실무 노무, 세무·절세, 금융·재테크, 건강 관리 및 일상생활 정보를 정확한 공식 데이터를 바탕으로 정리해 드리는 전문 정보 매거진입니다."
+            if is_worker
+            else "저희 사이트는 일상생활 속에서 꼭 필요한 실용 정보와 팁을 제공하는 신뢰성 있는 전문 정보 플랫폼입니다."
+        )
+        about_sub = (
+            "독자 여러분이 복잡한 제도·금융·건강 정보를 한눈에 이해하고 실생활과 업무에 바로 적용할 수 있도록 항상 최신 공신력 자료와 팩트 체크를 거쳐 콘텐츠를 발행합니다."
+            if is_worker
+            else "독자 여러분의 일상(Life)과 근로(Worker) 전반에 걸쳐 유용하고 유익한 가이드를 제공하기 위해 항상 정확한 팩트와 최신 정책을 기반으로 글을 발행하고 있습니다."
+        )
         essential_pages = {
             "about-us": {
                 "title": "사이트 소개",
-                "content": """
-<h2>WinOne 매체 소개</h2>
-<p>저희 사이트는 일상생활 속에서 꼭 필요한 실용 정보와 팁을 제공하는 신뢰성 있는 전문 정보 플랫폼입니다.</p>
-<p>독자 여러분의 일상(Life)과 근로(Worker) 전반에 걸쳐 유용하고 유익한 가이드를 제공하기 위해 항상 정확한 팩트와 최신 정책을 기반으로 글을 발행하고 있습니다.</p>
+                "content": f"""
+<h2>{about_heading}</h2>
+<p>{about_lead}</p>
+<p>{about_sub}</p>
 <h3>핵심 가치</h3>
 <ul>
   <li><strong>정확성</strong>: 정부 부처 및 공신력 있는 기관의 공식 데이터를 바탕으로 신뢰할 수 있는 정보만을 다룹니다.</li>

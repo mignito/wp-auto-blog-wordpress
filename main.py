@@ -244,6 +244,7 @@ def main():
     parser.add_argument("--test-post", action="store_true", help="더미 글로 WordPress 발행만 테스트 (AI API 미사용)")
     parser.add_argument("--keyword", type=str, help="직접 키워드 지정 (트렌드 탐색 건너뜀)")
     parser.add_argument("--category", type=str, default="금융", help="카테고리 지정 (keyword 옵션 사용 시)")
+    parser.add_argument("--cleanup-media", action="store_true", help="오래된 미디어 수동 정리 (주의: 발행글 이미지 404 방지를 위해 기본 비활성화)")
     args = parser.parse_args()
 
     print("=" * 50)
@@ -265,8 +266,9 @@ def main():
     # 사이트맵 검사 자가진단
     check_sitemap()
 
-    # 7일 경과한 오래된 썸네일 이미지 자동 삭제 (웹용량 자동 순환)
-    delete_old_media(publisher, 7)
+    # 기존 글 본문/대표 이미지 404 깨짐 방지를 위해 자동 삭제 중단 (--cleanup-media 옵션 시에만 실행)
+    if args.cleanup_media and not args.dry:
+        delete_old_media(publisher, 7)
 
     # 연결 테스트 모드
     if args.test:
