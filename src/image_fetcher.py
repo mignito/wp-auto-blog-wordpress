@@ -216,8 +216,9 @@ class ImageFetcher:
             ov_draw.text((640, 626), sub_text, font=f_sub, fill=(248, 250, 252, 255), anchor="mm")
 
             composed = Image.alpha_composite(base.convert("RGBA"), overlay).convert("RGB")
+            composed = composed.resize((1200, 675), Image.Resampling.LANCZOS)
             os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-            composed.save(out_path, format="JPEG", quality=91, optimize=True)
+            composed.save(out_path, format="JPEG", quality=76, progressive=True, optimize=True)
             return True
         except Exception as e:
             print(f"  [썸네일 합성 오류] 원본 이미지 폴백 사용: {e}")
@@ -244,8 +245,9 @@ class ImageFetcher:
             ov_draw.text((76, 602), f"핵심 체크  |  {summary_line}", font=f_text, fill=(255, 255, 255, 255), anchor="lm")
 
             composed = Image.alpha_composite(base.convert("RGBA"), overlay).convert("RGB")
+            composed = composed.resize((960, 540), Image.Resampling.LANCZOS)
             os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-            composed.save(out_path, format="JPEG", quality=89, optimize=True)
+            composed.save(out_path, format="JPEG", quality=76, progressive=True, optimize=True)
             return True
         except Exception as e:
             print(f"  [본문 카드 합성 오류] 원본 폴백: {e}")
@@ -364,10 +366,10 @@ class ImageFetcher:
             elif idx == 2:
                 try:
                     detail_path = os.path.join(img_dir, f"detail_photo_{ts}.jpg")
-                    base = self._center_crop(Image.open(io.BytesIO(img_bytes)), 1200, 675)
-                    base.save(detail_path, format="JPEG", quality=88, optimize=True)
+                    base = self._center_crop(Image.open(io.BytesIO(img_bytes)), 960, 540)
+                    base.save(detail_path, format="JPEG", quality=75, progressive=True, optimize=True)
                     item["local_path"] = detail_path
-                    print(f"  ✓ [본문 실사 3] 16:9 고화질 리사이즈 최적화 완료: {detail_path}")
+                    print(f"  ✓ [본문 실사 3] 16:9 경량 최적화 완료: {detail_path}")
                 except Exception:
                     pass
 

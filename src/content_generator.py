@@ -41,10 +41,10 @@ class ContentGenerator:
     _BODY_SYSTEM_STATIC = """직접 겪은 경험담을 바탕으로 SEO 최적화된 블로그 글을 씁니다.
 
 【글쓰기 규칙】
-1. 도입부: 개인 경험 에피소드로 시작 ("제가 작년에...", "지인이 이 문제로...")
-2. 본문: 시행착오/실패담 1개 이상 포함, 구체적 수치 언급
-3. 문체: 구어체 (거든요/더라고요/잖아요), 짧은 문장+긴 문장 교차
-4. 금지: "물론", "또한", "따라서", "이처럼", "결론적으로" 사용 금지
+1. 도입부: 매 글마다 동일한 문장 패턴("제가 작년에..." 반복) 대신 ①실제 민원·상담 사례 ②통계/정책 변화 대비 ③비용·기한 손해 체크 중 상황에 맞는 자연스러운 도입부로 시작
+2. 본문: 흔한 오해·시행착오 사례 1개 이상 포함, 구체적 금액·비율·기한·기관명 명시
+3. 문체: 친근하면서도 신뢰감 있는 설명체 (해요체/습니다체 일관 유지), 짧은 문장+긴 문장 교차
+4. 금지: "물론", "또한", "따라서", "이처럼", "결론적으로", "요약하자면", "~에 대해 알아보겠습니다" 사용 금지
 5. HTML 구조 엄수, 마크다운 절대 금지
 
 【SEO/GEO 필수 규칙】
@@ -281,13 +281,15 @@ JSON만 출력."""
             except Exception:
                 pass
 
+        now = __import__("datetime").datetime.now()
+        cur_year = now.year
         return {
-            "main_title": f"2026~2027년 {keyword} 핵심 조건 및 신청·활용 실전 가이드",
-            "meta_description": f"2026년 최신 기준 {keyword} 대상 조건부터 신청 방법, 놓치기 쉬운 주의사항까지 한눈에 정리했습니다.",
+            "main_title": f"{cur_year}년 {keyword} 핵심 조건 및 신청·활용 가이드",
+            "meta_description": f"{cur_year}년 최신 기준 {keyword} 대상 조건부터 신청 방법, 놓치기 쉬운 주의사항까지 한눈에 정리했습니다.",
             "thumb_badge": f"{category} 핵심가이드",
             "thumb_line1": keyword[:10],
             "thumb_line2": "핵심 기준 총정리",
-            "thumb_sub": f"2026~2027 최신 기준 필수 체크포인트",
+            "thumb_sub": f"{cur_year} 최신 기준 필수 체크포인트",
             "body_card_summary": f"{keyword} 신청 전 꼭 확인해야 할 핵심 요약",
             "sections": [{"h2": f"{keyword} 핵심 기준 정리", "key_points": [keyword], "include_table": True, "include_list": True}],
             "faq": [],
@@ -524,7 +526,7 @@ JSON 배열만 출력."""
         }
 
     def _get_related_posts(self, keyword: str, category: str, session=None) -> str:
-        """내부 추천글 3개 + (winone-life인 경우) blog.winone-life.com 실시간 인기 이슈 2개 교차 배치"""
+        """키워드 유사도 기반 동일 사이트 내부 관련글 최대 3개(+ winone-life 한정 자매 이슈 2개) 매칭"""
         wp_url = os.getenv("WP_URL", "").rstrip("/")
         username = os.getenv("WP_USERNAME")
         app_password = os.getenv("WP_APP_PASSWORD")
@@ -533,7 +535,7 @@ JSON 배열만 출력."""
         sister_items = ""
         try:
             api_url = f"{wp_url}/wp-json/wp/v2/posts"
-            params = {"per_page": 12, "status": "publish", "orderby": "date", "_fields": "title,link"}
+            params = {"per_page": 40, "status": "publish", "orderby": "date", "_fields": "title,link"}
 
             if session:
                 resp = session.get(api_url, params=params, timeout=10)
@@ -546,19 +548,23 @@ JSON 배열만 출력."""
             if resp.status_code == 200:
                 posts = [p for p in resp.json() if "2024년" not in p.get("title", {}).get("rendered", "")]
                 if posts:
-                    import random
-                    sample = random.sample(posts, min(3, len(posts)))
-                    for idx, post in enumerate(sample, 1):
-                        t = re.sub(r"<[^>]+>", "", post.get("title", {}).get("rendered", ""))
-                        l = post.get("link", "")
-                        if t and l:
-                            internal_items += (
-                                f'<li style="margin-bottom:10px;list-style:none;">'
-                                f'<a href="{l}" style="display:flex;justify-content:space-between;align-items:center;padding:12px 15px;background:#ffffff;border:1px solid #cbd5e1;border-radius:10px;color:#1e3a8a;font-weight:700;font-size:15px;text-decoration:none;">'
-                                f'<span><strong style="color:#2563eb;margin-right:6px;">[필독 {idx}]</strong> {t}</span>'
-                                f'<span style="color:#3b82f6;font-size:13px;white-space:nowrap;margin-left:8px;">보러가기 ➔</span>'
-                                f'</a></li>\n'
-                            )
+                    kw_tokens = [w for w in re.sub(r"[^가-힣a-zA-Z0-9\s]", " ", keyword.lower()).split() if len(w) >= 2]
+                    scored_posts = []
+                    for idx, post in enumerate(posts):
+                        raw_t = re.sub(r"<[^>]+>", "", post.get("title", {}).get("rendered", "")).strip()
+                        lower_t = raw_t.lower()
+                        score = max(0.0, 5.0 - idx * 0.1) + sum(15.0 for tk in kw_tokens if tk in lower_t)
+                        scored_posts.append((score, raw_t, post.get("link", "")))
+                    scored_posts.sort(key=lambda x: x[0], reverse=True)
+                    top_posts = [(t, l) for _, t, l in scored_posts[:3] if t and l]
+                    for idx, (t, l) in enumerate(top_posts, 1):
+                        internal_items += (
+                            f'<li style="margin-bottom:10px;list-style:none;">'
+                            f'<a href="{l}" style="display:flex;justify-content:space-between;align-items:center;padding:12px 15px;background:#ffffff;border:1px solid #cbd5e1;border-radius:10px;color:#1e3a8a;font-weight:700;font-size:15px;text-decoration:none;">'
+                            f'<span><strong style="color:#2563eb;margin-right:6px;">[함께 읽기 {idx}]</strong> {t}</span>'
+                            f'<span style="color:#3b82f6;font-size:13px;white-space:nowrap;margin-left:8px;">보러가기 ➔</span>'
+                            f'</a></li>\n'
+                        )
         except Exception as e:
             print(f"  관련 글 가져오기 오류: {e}")
 

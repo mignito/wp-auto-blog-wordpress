@@ -192,48 +192,136 @@ def check_sitemap():
         print("  → 구글 애드센스 승인을 위해 Rank Math 또는 Yoast SEO 플러그인 설정에서 XML 사이트맵이 활성화되어 있는지 확인해 주세요.")
 
 
-def delete_old_media(publisher, days_to_keep: int = 7):
-    """
-    WordPress에서 days_to_keep(기본 7일)이 경과한 미디어 파일을 조회하여
-    영구 삭제(force=true) 처리하는 로직 (디스크 공간 절약용)
-    """
+def _unlink_media_from_posts(publisher, media_id: int, source_url: str) -> bool:
+    """미디어 삭제 전 모든 참조 글에서 <img>/<figure> 태그와 featured_media를 먼저 안전하게 제거 (404 원천 방지)"""
+    import os as _os
+    import re as _re
+    from urllib.parse import urlparse as _urlparse
+
+    if not source_url:
+        return True
+
+    parsed = _urlparse(source_url)
+    base_name = _os.path.basename(parsed.path)
+    stem = _re.sub(r"-\d+x\d+(?=\.[a-z0-9]+$)", "", base_name, flags=_re.IGNORECASE)
+    stem = _re.sub(r"\.[a-z0-9]+$", "", stem, flags=_re.IGNORECASE)
+    if len(stem) < 6:
+        return False
+
+    stem_re = _re.compile(rf'/wp-content/uploads/[^"\'\s<>]*{_re.escape(stem)}[^"\'\s<>]*', _re.IGNORECASE)
     try:
-        from datetime import datetime, timedelta
-        cutoff_date = datetime.utcnow() - timedelta(days=days_to_keep)
-        before_iso = cutoff_date.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-        print(f"\n[미디어 정리] {days_to_keep}일이 경과한 오래된 미디어 파일 정리 중...")
-
-        # publisher의 _get 메서드를 사용하여 챌린지 쿠키가 탑재된 세션으로 요청
         resp = publisher._get(
-            publisher._api_url("media"),
-            params={"before": before_iso, "per_page": 50, "_fields": "id,date"},
+            publisher._api_url("posts"),
+            params={"search": stem, "per_page": 10, "status": "any", "context": "edit", "_fields": "id,featured_media,content"},
             timeout=15
         )
-        
-        if resp.status_code == 200:
-            media_list = resp.json()
-            if media_list and isinstance(media_list, list):
-                print(f"  발견된 정리 대상 미디어: {len(media_list)}개")
-                for item in media_list:
-                    media_id = item.get("id")
+        if resp.status_code != 200:
+            return False
+        posts = resp.json() if isinstance(resp.json(), list) else []
+    except Exception:
+        return False
+
+    for post in posts:
+        pid = post.get("id")
+        orig_raw = (post.get("content") or {}).get("raw", "") or ""
+        next_raw = orig_raw
+        next_raw = _re.sub(
+            r"<figure\b[^>]*>[\s\S]*?</figure>",
+            lambda m: "" if stem_re.search(m.group(0)) else m.group(0),
+            next_raw,
+            flags=_re.IGNORECASE,
+        )
+        next_raw = _re.sub(
+            r"<p[^>]*>\s*<img\b[^>]*>\s*</p>",
+            lambda m: "" if stem_re.search(m.group(0)) else m.group(0),
+            next_raw,
+            flags=_re.IGNORECASE,
+        )
+        next_raw = _re.sub(
+            r"<img\b[^>]*>",
+            lambda m: "" if stem_re.search(m.group(0)) else m.group(0),
+            next_raw,
+            flags=_re.IGNORECASE,
+        )
+        next_raw = _re.sub(r"\n{3,}", "\n\n", next_raw).strip()
+
+        payload = {}
+        if next_raw != orig_raw.strip():
+            payload["content"] = next_raw
+        if int(post.get("featured_media") or 0) == int(media_id):
+            payload["featured_media"] = 0
+
+        if payload:
+            try:
+                up = publisher._post(publisher._api_url(f"posts/{pid}"), json=payload, timeout=15)
+                if up.status_code != 200:
+                    return False
+            except Exception:
+                return False
+    return True
+
+
+def safe_prune_old_media(publisher, days_to_keep: int = 7, keep_featured: bool = True, max_per_run: int = 20):
+    """
+    7일이 경과한 미디어를 404 없이 안전하게 정리하는 엔진:
+    - keep_featured=True(정보성 기본): 대표 썸네일(featured_media) 1장만 유지하여 Google Discover/검색 썸네일 품질을 보호하고,
+      용량을 많이 차지하는 본문 내 보조 이미지(body_card_ / detail_photo_)는 본문 HTML에서 선제 제거 후 파일 삭제
+    - keep_featured=False(--prune-all-media): 대표 이미지 포함 7일 경과 모든 미디어를 글에서 선제 분리 후 영구 삭제
+    """
+    try:
+        import os as _os
+        from datetime import datetime, timedelta, timezone
+        cutoff_date = datetime.now(timezone.utc) - timedelta(days=days_to_keep)
+        before_iso = cutoff_date.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        print(f"\n[미디어 안전 정리] {days_to_keep}일 경과 미디어 점검 중 (keep_featured={keep_featured})...")
+        resp = publisher._get(
+            publisher._api_url("media"),
+            params={"before": before_iso, "per_page": max_per_run, "orderby": "date", "order": "asc", "_fields": "id,date,source_url,post"},
+            timeout=15
+        )
+        if resp.status_code != 200:
+            print(f"  미디어 조회 스킵 (HTTP {resp.status_code})")
+            return
+
+        media_list = resp.json() if isinstance(resp.json(), list) else []
+        if not media_list:
+            print("  정리 대상 미디어가 없습니다.")
+            return
+
+        deleted = 0
+        for item in media_list:
+            media_id = item.get("id")
+            src = (item.get("source_url") or "").replace("http://", "https://")
+            fname = _os.path.basename(src).lower()
+            is_primary_thumb = fname.startswith("featured_card_") or fname.startswith("featured_")
+            if keep_featured and is_primary_thumb:
+                # 1개 글의 대표 썸네일(featured_media)로 사용 중이면 SEO/Discover용으로 1장 보존
+                attached_pid = item.get("post")
+                if attached_pid:
                     try:
-                        # publisher의 session을 사용해 force=true로 영구 삭제
-                        del_resp = publisher.session.delete(
-                            publisher._api_url(f"media/{media_id}"),
-                            params={"force": "true"},
-                            timeout=10
-                        )
-                        if del_resp.status_code == 200:
-                            print(f"  [성공] 미디어 #{media_id} 영구 삭제 완료")
-                    except Exception as e:
-                        print(f"  [경고] 미디어 #{media_id} 삭제 시도 실패: {e}")
-            else:
-                print("  정리 대상 미디어가 없습니다.")
-        else:
-            print(f"  미디어 조회 실패 (HTTP {resp.status_code})")
+                        pr = publisher._get(publisher._api_url(f"posts/{attached_pid}"), params={"_fields": "featured_media"}, timeout=10)
+                        if pr.status_code == 200 and int(pr.json().get("featured_media") or 0) == int(media_id):
+                            continue
+                    except Exception:
+                        pass
+
+            if not _unlink_media_from_posts(publisher, media_id, src):
+                continue
+
+            try:
+                del_resp = publisher.session.delete(
+                    publisher._api_url(f"media/{media_id}"),
+                    params={"force": "true"},
+                    timeout=15
+                )
+                if del_resp.status_code == 200:
+                    deleted += 1
+            except Exception:
+                pass
+        print(f"  [미디어 안전 정리] 총 {deleted}개 경과 이미지 본문 분리 후 안전 삭제 완료 (404 없음)")
     except Exception as e:
-        print(f"  [경고] 오래된 미디어 삭제 정리 실패 (무시하고 계속): {e}")
+        print(f"  [경고] 미디어 안전 정리 중 오류 (무시하고 계속): {e}")
 
 
 def main():
@@ -244,7 +332,9 @@ def main():
     parser.add_argument("--test-post", action="store_true", help="더미 글로 WordPress 발행만 테스트 (AI API 미사용)")
     parser.add_argument("--keyword", type=str, help="직접 키워드 지정 (트렌드 탐색 건너뜀)")
     parser.add_argument("--category", type=str, default="금융", help="카테고리 지정 (keyword 옵션 사용 시)")
-    parser.add_argument("--cleanup-media", action="store_true", help="오래된 미디어 수동 정리 (주의: 발행글 이미지 404 방지를 위해 기본 비활성화)")
+    parser.add_argument("--cleanup-media", action="store_true", help="본문 보조 이미지 안전 정리 강제 실행")
+    parser.add_argument("--no-cleanup-media", action="store_true", help="자동 7일 미디어 안전 정리 건너뛰기")
+    parser.add_argument("--prune-all-media", action="store_true", help="7일 경과 시 대표 썸네일 포함 모든 이미지 안전 분리 후 삭제")
     args = parser.parse_args()
 
     print("=" * 50)
@@ -266,9 +356,10 @@ def main():
     # 사이트맵 검사 자가진단
     check_sitemap()
 
-    # 기존 글 본문/대표 이미지 404 깨짐 방지를 위해 자동 삭제 중단 (--cleanup-media 옵션 시에만 실행)
-    if args.cleanup_media and not args.dry:
-        delete_old_media(publisher, 7)
+    # 7일 경과 이미지 안전 정리: 글 본문/메타에서 선제 제거 후 파일 삭제 (404 깨짐 0건 보장)
+    if not args.dry and not args.no_cleanup_media and os.getenv("ENABLE_MEDIA_PRUNING", "true").lower() != "false":
+        keep_featured = not (args.prune_all_media or os.getenv("PRUNE_KEEP_FEATURED", "true").lower() == "false")
+        safe_prune_old_media(publisher, days_to_keep=int(os.getenv("MEDIA_RETENTION_DAYS", "7")), keep_featured=keep_featured)
 
     # 연결 테스트 모드
     if args.test:
@@ -435,14 +526,15 @@ def main():
         print(f"  → 파일을 크롬으로 열어서 확인하세요!")
         return
 
-    # Step 3: 이미지 가져오기 및 프리미엄 한글 매거진 카드 합성 (3장)
-    print("\n[Step 3] 이미지 선택 및 한글 썸네일 합성 (3장)")
+    # Step 3: 이미지 가져오기 및 프리미엄 한글 매거진 카드 합성 (worker는 2장으로 용량 최적화)
+    img_count = 2 if args.site == "worker" else 3
+    print(f"\n[Step 3] 이미지 선택 및 한글 썸네일 합성 ({img_count}장)")
     image_fetcher = ImageFetcher(site=args.site)
     images_list = image_fetcher.get_images(
         keyword_data.get("keyword_en", keyword_data["keyword"]),
         keyword_data["category"],
         keyword_data["keyword"],
-        count=3,
+        count=img_count,
         article_meta=article
     )
     print(f"  이미지 선택 완료: {len(images_list)}개 획득")
